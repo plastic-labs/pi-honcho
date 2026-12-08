@@ -5,7 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { ServerError } from "@honcho-ai/sdk";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { JsonObject } from "../extensions/config-file.js";
-import { HonchoRuntime } from "../extensions/runtime.js";
+import { HonchoRuntime, SCOPES_DENIED_NOTICE } from "../extensions/runtime.js";
 import { MockHoncho } from "./integration/mock-honcho.js";
 
 const TIMEOUT = 5_000;
@@ -167,6 +167,43 @@ describe("session scopes", () => {
       expect(bodies.slice(1).every((body) => !("scopes" in body))).toBe(true);
       // The directives still name the scopes after a reconnect
       expect(runtime.scopes).toEqual(bodies[0]?.scopes);
+    },
+  );
+
+  it(
+    "a key that can't add scopes still saves the session, warns once, and stops sending scopes",
+    { timeout: TIMEOUT },
+    async () => {
+      writeConfig(keyConfig());
+      mock.fail("session", {
+        status: 401,
+        detail: "Scope membership requires a workspace-level key",
+        times: 1,
+      });
+      const notify = vi.fn();
+      const ctx = {
+        ...fakeCtx(),
+        ui: { setStatus: () => {}, notify, theme: {} },
+      } as unknown as ExtensionContext;
+      const { runtime } = makeRuntime();
+      runtime.start(ctx, { newSession: true });
+      const connection = await runtime.connect();
+      expect(connection).toBeDefined();
+      expect(runtime.phase).toBe("connected");
+
+      // A later new pi session in the same process doesn't try scopes again
+      runtime.start(ctx, { newSession: true });
+      await runtime.connect();
+
+      const bodies = mock.calls("session").map((r) => r.body as Record<string, unknown>);
+      expect(bodies).toHaveLength(3);
+      expect(bodies[0]).toHaveProperty("scopes");
+      expect(bodies.slice(1).every((body) => !("scopes" in body))).toBe(true);
+      const warned = notify.mock.calls.filter(([text]) =>
+        String(text).includes(SCOPES_DENIED_NOTICE),
+      );
+      expect(warned).toHaveLength(1);
+      expect(runtime.settings.warnings).toContain(SCOPES_DENIED_NOTICE);
     },
   );
 });

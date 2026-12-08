@@ -9,6 +9,7 @@ import {
   HOST,
   displayPath,
   getConfigPath,
+  readConfig,
   readConfigStrict,
 } from "./config-file.js";
 import type { JsonObject } from "./config-file.js";
@@ -25,11 +26,29 @@ import type { Clients } from "./honcho.js";
 import { log, logPath } from "./log.js";
 import { START_ENTRY_TYPE, fetchStartupMemory } from "./memory.js";
 import type { StartEntryData, StartupMemory } from "./memory.js";
-import { hasEnvrc, isUpgradeStart, transferEnv, transferNotice } from "./env-transfer.js";
 import { sessionNameFor, sessionScopes } from "./session-name.js";
-import { DEAD_HOST_KEYS, TIMEOUT_MS, endpointLabel, resolveSettings } from "./settings.js";
+import {
+  DEAD_HOST_KEYS,
+  ENABLED_FILE_NOTICE,
+  TIMEOUT_MS,
+  endpointLabel,
+  legacyEnvMessage,
+  resolveSettings,
+  wasTurnedOff,
+} from "./settings.js";
 import type { PiSettings } from "./settings.js";
 import { FooterStatus } from "./ui/status.js";
+
+/** Shown once when the key can't add sessions to scopes. */
+export const SCOPES_DENIED_NOTICE =
+  "This Honcho key can't add sessions to scopes (that needs a workspace-level key), so sessions are saved without their repo and host scopes.";
+
+/** Honcho refuses `scopes` from a key that isn't workspace-level (401 "Scope membership requires a workspace-level key"). */
+export const isScopeDenied = (error: unknown): boolean => {
+  const status = (error as { status?: unknown } | null)?.status;
+  const message = error instanceof Error ? error.message : String(error);
+  return (status === 401 || status === 403) && /scope membership/i.test(message);
+};
 
 export const TOOL_NAMES = { chat: "honcho_chat", search: "honcho_search" } as const;
 const RECONNECT_MS = 30_000;
@@ -84,8 +103,13 @@ export class HonchoRuntime {
   /** pi started a new session, so its Honcho session is new and joins the repo and host scopes. */
   private newSession = false;
   private migrationStarted = false;
-  /** Shown in the status panel for this process when 1.0.x env names were moved into `hosts.pi`. */
-  private envNotice: string | undefined;
+  /** Shown once, on the start that migrated a 1.0.x config that had `enabled: false`. */
+  private enabledNotice: string | undefined;
+  /** The key can't add sessions to scopes (it isn't workspace-level): later sessions skip them. */
+  private scopesDenied = false;
+  private scopesNotice: string | undefined;
+  /** `config.legacy_env` is logged once per process. */
+  private legacyEnvLogged = false;
   /** The startup config move; connect() and ready() wait for it so they never read the old shape. */
   private migrating: Promise<void> | undefined;
 
@@ -121,7 +145,7 @@ export class HonchoRuntime {
       return undefined;
     }
     this.migrationStarted = true;
-    const upgrade = isUpgradeStart(this.store.path);
+    const wasOff = wasTurnedOff(readConfig(this.store.path));
     this.migrating = migrateHost(this.store.path, HOST, DEAD_HOST_KEYS, piHonchoReader)
       .then(
         (changed) => {
@@ -129,18 +153,14 @@ export class HonchoRuntime {
           if (changed.length) {
             this.log("config.migrated", { changed });
           }
-        },
-        (error: unknown) => this.log("config.migrate_failed", { error: errorMessage(error) }),
-      )
-      .then(() => transferEnv(this.store.path, process.env, { upgrade }))
-      .then(
-        (moved) => {
-          if (moved.length) {
-            this.envNotice = transferNotice(moved, hasEnvrc());
-            this.log("config.env_moved", { moved, envrc: hasEnvrc() });
+          // Only the start that migrates sees the unmarked block, so this shows once.
+          if (wasOff) {
+            this.enabledNotice = ENABLED_FILE_NOTICE;
+            this.log("config.enabled_dropped", {});
+            this.safe(() => this.ctx?.ui.notify(`honcho: ${ENABLED_FILE_NOTICE}`, "warning"));
           }
         },
-        (error: unknown) => this.log("config.env_move_failed", { error: errorMessage(error) }),
+        (error: unknown) => this.log("config.migrate_failed", { error: errorMessage(error) }),
       )
       .finally(() => {
         this.migrating = undefined;
@@ -189,8 +209,17 @@ export class HonchoRuntime {
       return false;
     }
     this.settings = resolveSettings(this.file);
-    if (this.envNotice) {
-      this.settings.warnings.unshift(this.envNotice);
+    if (this.enabledNotice) {
+      this.settings.warnings.unshift(this.enabledNotice);
+    }
+    if (this.scopesNotice) {
+      this.settings.warnings.unshift(this.scopesNotice);
+    }
+    if (!this.legacyEnvLogged) {
+      this.legacyEnvLogged = true;
+      for (const legacy of this.settings.legacyEnv) {
+        this.log("config.legacy_env", { message: legacyEnvMessage(legacy) });
+      }
     }
     this.credential = this.store.resolve(this.settings.baseUrl);
     this.syncTools();
@@ -287,6 +316,18 @@ export class HonchoRuntime {
     }
   }
 
+  /** Warn once that this key can't use scopes, and stop sending them for the rest of the process. */
+  private denyScopes(): void {
+    if (this.scopesDenied) {
+      return;
+    }
+    this.scopesDenied = true;
+    this.scopesNotice = SCOPES_DENIED_NOTICE;
+    this.settings.warnings.unshift(SCOPES_DENIED_NOTICE);
+    this.log("scopes.denied", {});
+    this.safe(() => this.ctx?.ui.notify(`honcho: ${SCOPES_DENIED_NOTICE}`, "warning"));
+  }
+
   private async doConnect(generation: number): Promise<Connection | undefined> {
     const { settings } = this;
     this.setPhase("connecting");
@@ -303,7 +344,7 @@ export class HonchoRuntime {
       const sessionName = this.resolveSessionName();
       const scopes = await this.resolveScopes();
       // Scopes are attached only when the session is created; re-attaching would backfill it
-      const attach = this.newSession && scopes.length > 0;
+      let attach = this.newSession && scopes.length > 0 && !this.scopesDenied;
       const build = async (token: string, current: Credential): Promise<Connection> => {
         const clients = createClients({
           token,
@@ -325,10 +366,21 @@ export class HonchoRuntime {
           () => Promise.resolve(),
         );
         // Both peers join with Honcho's defaults: each observes itself, not the other
-        const session = await clients.fast.session(sessionName, {
-          peers: [userPeer, aiPeer],
-          ...(attach ? { scopes } : {}),
-        });
+        let session: Session;
+        try {
+          session = await clients.fast.session(sessionName, {
+            peers: [userPeer, aiPeer],
+            ...(attach ? { scopes } : {}),
+          });
+        } catch (error) {
+          // Only a workspace-level key may add a session to scopes; save the session without them
+          if (!attach || !isScopeDenied(error)) {
+            throw error;
+          }
+          attach = false;
+          this.denyScopes();
+          session = await clients.fast.session(sessionName, { peers: [userPeer, aiPeer] });
+        }
         return {
           clients,
           credential: current,

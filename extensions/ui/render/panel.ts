@@ -97,7 +97,13 @@ export const formatStatusPanel = (
     lines.push(...row("account", styled("not signed in", dim)));
   }
   lines.push(
-    ...scoped("workspace", styled(s.workspace.value), s.workspace.scope),
+    ...scoped(
+      "workspace",
+      s.workspace.note
+        ? [...styled(s.workspace.value), ...styled(` (${s.workspace.note})`, dim)]
+        : styled(s.workspace.value),
+      s.workspace.scope,
+    ),
     ...scoped("peers", units([`${s.peers.user} (you)`, `${s.peers.ai} (agent)`]), s.peers.scope),
     ...(s.session
       ? scoped("session", styled(s.session.name), "one per pi session")

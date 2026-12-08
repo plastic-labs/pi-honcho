@@ -23,7 +23,8 @@ export interface StatusSnapshot {
     /** Minutes until the OAuth access token is refreshed. */
     renewsInMin?: number;
   };
-  workspace: { value: string; scope: ScopeTag };
+  /** `note` names a 1.0.x env var that supplied the value. */
+  workspace: { value: string; scope: ScopeTag; note?: string };
   peers: { user: string; ai: string; scope: ScopeTag };
   session?: { name: string; scopes: string[] };
   memory?: { conclusions?: number; peerCardFacts?: number; sessions?: number };

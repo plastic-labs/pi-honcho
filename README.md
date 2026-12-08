@@ -76,7 +76,7 @@ Environment variables win over the config file. `/honcho config` names the varia
 | `HONCHO_AI_PEER`     | agent peer                                                 |
 | `HONCHO_CONFIG_PATH` | config file location                                       |
 
-pi-honcho 1.0's `HONCHO_ENDPOINT` and `HONCHO_WORKSPACE_ID` are moved into `hosts.pi` the first time 1.1 starts, and aren't read after that. To turn pi-honcho off, use `pi config` (`pi config --local` for one project).
+pi-honcho 1.0's `HONCHO_WORKSPACE_ID` and `HONCHO_ENDPOINT` still work, after `HONCHO_WORKSPACE` and `HONCHO_BASE_URL` / `HONCHO_URL`; they're read at each start and never written to the config file, and the status panel shows when one is in effect. To turn pi-honcho off, use `pi config` (`pi config --local` for one project); `enabled` and `HONCHO_ENABLED` are no longer read.
 
 ## Trying a local checkout
 

@@ -138,6 +138,12 @@ const peersScope = (sources: PiSettings["sources"]): ScopeTag => {
   return tags.includes("pi only") ? "pi only" : "default";
 };
 
+/** `note` when a 1.0.x env name supplied the workspace. */
+const workspaceNote = (settings: PiSettings): { note?: string } => {
+  const legacy = settings.legacyEnv.find((l) => l.field === "workspace");
+  return legacy ? { note: `from ${legacy.old}` } : {};
+};
+
 /** The connected session, else the name pi's session id maps to. */
 const sessionOf = (runtime: HonchoRuntime): StatusSnapshot["session"] => {
   let name = runtime.connection?.sessionName ?? runtime.sessionName;
@@ -173,7 +179,11 @@ export const collectStatus = async (
     state,
     endpoint,
     account: accountOf(settings.peerName, runtime.credential, connected, opts.now ?? Date.now()),
-    workspace: { value: settings.workspace, scope: scopeTag(settings.sources.workspace) },
+    workspace: {
+      value: settings.workspace,
+      scope: scopeTag(settings.sources.workspace),
+      ...workspaceNote(settings),
+    },
     peers: { user: settings.peerName, ai: settings.aiPeer, scope: peersScope(settings.sources) },
     session: sessionOf(runtime),
     tools: [TOOL_NAMES.chat, TOOL_NAMES.search],

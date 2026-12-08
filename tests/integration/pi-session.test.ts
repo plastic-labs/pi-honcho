@@ -349,7 +349,7 @@ describe("recall and legacy env names", () => {
   );
 
   it(
-    "moves HONCHO_WORKSPACE_ID into hosts.pi once and keeps HONCHO_URL as the base URL",
+    "reads HONCHO_WORKSPACE_ID at runtime without writing it, and keeps HONCHO_URL as the base URL",
     { timeout: TIMEOUT },
     async () => {
       const base = process.env.HONCHO_BASE_URL;
@@ -362,16 +362,49 @@ describe("recall and legacy env names", () => {
         await pi.session.prompt("Hello there, what do you know?");
         expect(mock.calls("session")[0]?.params.workspace).toBe("legacy-ws");
         const file = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, any>;
-        expect(file.hosts.pi.workspace).toBe("legacy-ws");
+        expect(file.hosts.pi.workspace).toBeUndefined();
         expect(file.hosts.pi.baseUrl).toBeUndefined();
         const log = readFileSync(join(root, ".honcho", "pi-honcho.log"), "utf8");
-        expect(log).toContain('"event":"config.env_moved"');
-        expect(log).not.toContain("deprecated");
+        expect(log).toContain('"event":"config.legacy_env"');
+        expect(log).toContain(
+          "HONCHO_WORKSPACE_ID=legacy-ws is in effect; rename it to HONCHO_WORKSPACE",
+        );
+        expect(log).not.toContain("HONCHO_URL=");
       } finally {
         delete process.env.HONCHO_URL;
         delete process.env.HONCHO_WORKSPACE_ID;
         process.env.HONCHO_BASE_URL = base;
       }
+    },
+  );
+
+  it(
+    "tells the user once that 1.0.x's enabled: false is gone, and Honcho runs",
+    { timeout: TIMEOUT },
+    async () => {
+      const pi = await boot({
+        hosts: { pi: { apiKey: API_KEY, peerName: "user", enabled: false } },
+      });
+      pi.script("Ok.");
+      await pi.session.prompt("Hello there, what do you know?");
+      expect(mock.requests).not.toEqual([]);
+      const file = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, any>;
+      expect(file.hosts.pi.enabled).toBeUndefined();
+      const logPath = join(root, ".honcho", "pi-honcho.log");
+      const count = () =>
+        readFileSync(logPath, "utf8").split('"event":"config.enabled_dropped"').length - 1;
+      expect(count()).toBe(1);
+
+      // The next start reads a migrated block: no notice again.
+      await current?.shutdown();
+      current = await startPi({
+        cwd: join(root, "proj"),
+        agentDir: join(root, "agent"),
+        extension: honcho,
+      });
+      current.script("Ok.");
+      await current.session.prompt("Again.");
+      expect(count()).toBe(1);
     },
   );
 

@@ -130,6 +130,23 @@ describe("status panel", () => {
     ]);
   });
 
+  it("names a 1.0.x env var that set the workspace", () => {
+    const note = "from HONCHO_WORKSPACE_ID";
+    for (const width of WIDTHS) {
+      const lines = plain(
+        formatStatusPanel(
+          snapshot({ workspace: { value: "client-acme", scope: "env", note } }),
+          width,
+          t,
+        ),
+      );
+      expectFits(lines, width);
+      if (width >= 80) {
+        expect(lines.find((l) => l.startsWith(" workspace"))).toContain(`client-acme (${note})`);
+      }
+    }
+  });
+
   it("fits every width and explains a signed-out state", () => {
     for (const width of WIDTHS) {
       expectFits(plain(formatStatusPanel(snapshot(), width, t)), width);
