@@ -1,4 +1,6 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { isCloud } from "@honcho-ai/harness-plugin-core";
+import { SOURCE, sleep, toTokens } from "../../auth/oauth.js";
 import type { AuthServer } from "../../auth/oauth.js";
 import { checkKey, describeLoginError, isCancelled, methodOptions } from "./flow.js";
 import type { LoginDeps, LoginResult, LoginTarget } from "./flow.js";
@@ -25,11 +27,9 @@ const browserLogin = async (
   target: LoginTarget,
   deps: LoginDeps,
 ): Promise<LoginResult> => {
-  const remembered = target.registeredClientId();
-  const choice = await deps.chooseClient(as, "browser", { registeredClientId: remembered });
-  if (choice.registered && choice.clientId !== remembered) {
-    target.rememberClient(choice.clientId);
-  }
+  const choice = await deps.chooseClient(as, "browser", {
+    registeredClientId: target.registeredClientId(),
+  });
   const login = await deps.startBrowserLogin(as, choice.clientId);
   const dialog = new AbortController();
   try {
@@ -55,7 +55,7 @@ const browserLogin = async (
         }
       });
     const token = await login.result;
-    return { kind: "oauth", token, clientId: choice.clientId };
+    return { kind: "oauth", tokens: toTokens(token, choice.clientId) };
   } finally {
     dialog.abort();
     login.cancel();
@@ -70,15 +70,19 @@ const deviceLogin = async (
 ): Promise<LoginResult> => {
   const choice = await deps.chooseClient(as, "device");
   const polling = new AbortController();
-  const code = await deps.requestDeviceCode(as, choice.clientId, { signal: polling.signal });
+  const code = await deps.requestDeviceCode({
+    clientId: choice.clientId,
+    source: SOURCE,
+    ...(as.deviceAuthorizationEndpoint ? { deviceUrl: as.deviceAuthorizationEndpoint } : {}),
+  });
   const dialog = new AbortController();
   try {
     ui.notify(
-      `honcho: open ${code.verification_uri} and enter ${code.user_code}${choice.note ? `. ${choice.note}` : ""}`,
+      `honcho: open ${code.verificationUri} and enter ${code.userCode}${choice.note ? `. ${choice.note}` : ""}`,
       "info",
     );
     void ui
-      .select(`Open ${code.verification_uri} and enter ${code.user_code}`, ["Cancel sign-in"], {
+      .select(`Open ${code.verificationUri} and enter ${code.userCode}`, ["Cancel sign-in"], {
         signal: dialog.signal,
       })
       .then(() => {
@@ -86,8 +90,12 @@ const deviceLogin = async (
           polling.abort();
         }
       });
-    const token = await deps.pollDeviceToken(as, choice.clientId, code, { signal: polling.signal });
-    return { kind: "oauth", token, clientId: choice.clientId };
+    const tokens = await deps.pollForToken(code, {
+      clientId: choice.clientId,
+      tokenUrl: as.tokenEndpoint,
+      sleep: (ms) => sleep(ms, polling.signal),
+    });
+    return { kind: "oauth", tokens };
   } finally {
     dialog.abort();
   }
@@ -101,7 +109,8 @@ export const plainLogin = async (
   deps: LoginDeps,
 ): Promise<LoginResult> => {
   try {
-    const as = method === "key" ? null : await deps.discover(target.baseUrl);
+    const as =
+      method === "key" || !isCloud(target.baseUrl) ? null : await deps.discover(target.baseUrl);
     let chosen = method;
     if (!chosen || !as) {
       const options = methodOptions(as);

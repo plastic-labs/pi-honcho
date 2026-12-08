@@ -1,10 +1,18 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { piHonchoReader, readGrant, suggestPeerName } from "@honcho-ai/harness-plugin-core";
 import type { Credential } from "../auth/credentials.js";
 import { CLI_CLIENT_ID } from "../auth/oauth.js";
-import { displayPath, readConfigStrict } from "../config-file.js";
+import {
+  HOST,
+  displayPath,
+  hostBlock,
+  readConfig,
+  readConfigStrict,
+  updateHost,
+} from "../config-file.js";
 import { errorMessage } from "../honcho.js";
 import type { HonchoRuntime } from "../runtime.js";
-import { deriveSessionName, sessionsMap } from "../session-name.js";
+import { toHonchoId } from "../settings.js";
 import { LOGIN_ENTRY_TYPE } from "./entries.js";
 import type { LoginEntryData } from "./entries.js";
 import { defaultLoginDeps, driveLogin } from "./login/flow.js";
@@ -43,23 +51,12 @@ const loginTarget = (
   baseUrl: runtime.settings.baseUrl,
   endpoint: runtime.host,
   workspace: runtime.settings.workspace,
-  registeredClientId: () => runtime.store.registeredClientId(),
-  rememberClient: (clientId) => runtime.store.rememberClient(clientId),
+  registeredClientId: () =>
+    readGrant(readConfig(runtime.store.path), HOST, piHonchoReader)?.clientId,
   setSigningIn: (on) => (on ? footer.hold() : footer.release()),
 });
 
-const sessionFor = (ctx: ExtensionCommandContext, runtime: HonchoRuntime): string =>
-  runtime.connection?.sessionName ??
-  deriveSessionName({
-    strategy: runtime.settings.sessionStrategy,
-    cwd: ctx.cwd,
-    peerName: runtime.settings.peerName,
-    sessions: sessionsMap(runtime.file),
-    instanceId: ctx.sessionManager.getSessionId(),
-  });
-
 const loginEntry = (
-  ctx: ExtensionCommandContext,
   runtime: HonchoRuntime,
   result: { kind: "oauth"; clientId: string } | { kind: "key" },
 ): LoginEntryData => {
@@ -71,15 +68,27 @@ const loginEntry = (
     workspace: settings.workspace,
     peer: settings.peerName,
     aiPeer: settings.aiPeer,
-    session: sessionFor(ctx, runtime),
-    strategy: settings.sessionStrategy,
+    session: runtime.connection?.sessionName ?? runtime.resolveSessionName(),
     savedTo: displayPath(runtime.store.path),
-    sharedWith: result.kind === "oauth" ? "shared with the honcho CLI" : "pi only",
   };
   if (result.kind === "oauth" && result.clientId === CLI_CLIENT_ID) {
-    entry.note = "Signed in with the honcho-cli client.";
+    entry.note = 'The approval page said "Honcho CLI"; the sign-in is still pi\'s own.';
   }
   return entry;
+};
+
+/**
+ * Setup asks who the user is once, offering the name the other Honcho plugins agree on, else
+ * `$USER`. Skipped when `hosts.pi.peerName` or `HONCHO_PEER_NAME` already says.
+ */
+const askPeerName = async (ctx: ExtensionCommandContext, runtime: HonchoRuntime): Promise<void> => {
+  const file = readConfig(runtime.store.path);
+  if (hostBlock(file).peerName || process.env.HONCHO_PEER_NAME || !ctx.hasUI) {
+    return;
+  }
+  const suggested = toHonchoId(suggestPeerName(file));
+  const typed = (await ctx.ui.input("Your name in Honcho (enter to accept)", suggested))?.trim();
+  updateHost({ peerName: typed ? toHonchoId(typed) : suggested }, runtime.store.path);
 };
 
 /** Saves the credential, reconnects, then records the signed-in block. */
@@ -102,10 +111,11 @@ const completeLogin = async (
   }
   try {
     if (result.kind === "oauth") {
-      runtime.store.saveGrant(result.token, result.clientId, runtime.settings.baseUrl);
+      await runtime.store.saveGrant(result.tokens);
     } else {
       runtime.store.savePiKey(result.key);
     }
+    await askPeerName(ctx, runtime);
   } catch (error) {
     footer.release();
     notify(`honcho: could not save the sign-in (${errorMessage(error)})`, "error");
@@ -114,9 +124,12 @@ const completeLogin = async (
   footer.hold();
   await runtime.restart();
   footer.release();
-  const usable = runtime.active || runtime.phase === "off" || runtime.phase === "unreachable";
+  const usable = runtime.active || runtime.phase === "unreachable";
   if (usable) {
-    const entry = loginEntry(ctx, runtime, result);
+    const entry = loginEntry(
+      runtime,
+      result.kind === "oauth" ? { kind: "oauth", clientId: result.tokens.clientId } : result,
+    );
     if (ctx.mode === "tui") {
       runtime.safe(() => runtime.pi.appendEntry(LOGIN_ENTRY_TYPE, entry));
     } else {
@@ -169,14 +182,12 @@ const signedOutMessage = (next: Credential | null, configPath: string): string =
   switch (next?.source) {
     case undefined:
       return "honcho: signed out of Honcho.";
-    case "shared-key":
-      return `honcho: signed out. pi now uses the shared apiKey in ${configPath}.`;
     case "oauth":
-      return "honcho: removed pi's key. pi now uses the Honcho sign-in it shares with the honcho CLI.";
+      return `honcho: removed pi's key. pi now uses its sign-in in ${configPath}.`;
     case "env":
       return "honcho: signed out. pi still uses HONCHO_API_KEY from your environment.";
-    case "pi-key":
-      return "honcho: signed out.";
+    case "apiKey":
+      return `honcho: signed out of the sign-in. pi now uses its API key in ${configPath}.`;
   }
 };
 
@@ -197,28 +208,14 @@ export const runLogout = async (
           "warning",
         );
         return;
-      case "shared-key":
-        ctx.ui.notify(
-          `honcho: pi uses the apiKey in ${configPath}, which other Honcho tools share, so pi won't remove it. Run /honcho off to stop using Honcho in pi.`,
-          "warning",
-        );
-        return;
-      case "pi-key":
+      case "apiKey":
         runtime.store.removePiKey();
         break;
-      case "oauth": {
-        const ok = await ctx.ui.confirm(
-          "Sign out of Honcho?",
-          "This revokes the sign-in for pi and the honcho CLI, which share it.",
-        );
-        if (!ok) {
-          return;
-        }
+      case "oauth":
         await runtime.footer.working("signing out", () =>
           runtime.store.removeGrant(runtime.settings.baseUrl),
         );
         break;
-      }
     }
   } catch (error) {
     ctx.ui.notify(`honcho: could not sign out (${errorMessage(error)})`, "error");

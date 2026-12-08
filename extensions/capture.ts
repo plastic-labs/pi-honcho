@@ -1,10 +1,19 @@
+import { existsSync } from "node:fs";
 import { parseSkillBlock } from "@earendil-works/pi-coding-agent";
 import type { Peer, Session } from "@honcho-ai/sdk";
 
 export const MAX_CHUNK = 24_000;
 const MAX_BATCH = 100;
-const TRIVIAL_REPLY =
-  /^(yes|no|ok|okay|sure|thanks|y|n|yep|nope|yeah|nah|continue|go ahead|do it|proceed)[.!]*$/i;
+const SLASH_COMMAND = /^\/([\w:-]+)(?:\s|$)/;
+
+/** `/skill:x args`, `/template args`; a prompt opening with an absolute path like `/tmp is full` is text. */
+export const isSlashCommand = (text: string): boolean => {
+  const name = SLASH_COMMAND.exec(text.trim())?.[1];
+  if (!name) {
+    return false;
+  }
+  return name.includes(":") || !existsSync(`/${name}`);
+};
 
 export interface CapturedMessage {
   role: "user" | "assistant";
@@ -55,7 +64,8 @@ export const collapseSkillBlock = (text: string): string => {
 
 /**
  * User and assistant text from one agent run; tool calls, thinking and pi's own injections are
- * dropped. The run's prompt is saved as typed, and not at all when another extension sent it.
+ * dropped. The run's prompt is saved as typed, and not at all when another extension sent it or
+ * it was a slash command (a skill or prompt template).
  */
 export const extractMessages = (
   messages: readonly unknown[],
@@ -85,7 +95,7 @@ export const extractMessages = (
         continue;
       }
       text = collapseSkillBlock(text);
-      if (text) {
+      if (text && !isSlashCommand(text)) {
         out.push({ role: "user", text, timestamp: message.timestamp });
       }
     } else if (message.role === "assistant") {
@@ -101,7 +111,10 @@ export const extractMessages = (
   return out;
 };
 
-/** Splits at a newline, else a space, else hard; each part stays under the server's 25k limit. */
+/**
+ * Splits at a newline, else a space, else hard; each part stays under the server's 25k limit.
+ * The separator ends its part, so the parts (without their prefixes) join back to the exact text.
+ */
 export const chunkText = (text: string, max = MAX_CHUNK): string[] => {
   if (text.length <= max) {
     return [text];
@@ -117,8 +130,9 @@ export const chunkText = (text: string, max = MAX_CHUNK): string[] => {
     if (cut < budget / 2) {
       cut = budget;
     }
-    parts.push(rest.slice(0, cut));
-    rest = rest.slice(cut).replace(/^\s+/, "");
+    const end = cut === budget ? cut : cut + 1;
+    parts.push(rest.slice(0, end));
+    rest = rest.slice(end);
   }
   if (rest) {
     parts.push(rest);
@@ -139,13 +153,10 @@ export const toInputs = (
 ) =>
   messages.flatMap((message) => {
     const peer = message.role === "user" ? target.userPeer : target.aiPeer;
-    const trivial = message.role === "user" && TRIVIAL_REPLY.test(message.text);
     return chunkText(message.text).map((chunk) =>
       peer.message(chunk, {
         metadata: meta,
         createdAt: message.timestamp ? new Date(message.timestamp) : undefined,
-        // One-word replies carry nothing for the deriver to reason about
-        configuration: trivial ? { reasoning: { enabled: false } } : undefined,
       }),
     );
   });

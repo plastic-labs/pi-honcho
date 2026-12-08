@@ -7,13 +7,9 @@ import { AuthenticationError, ConnectionError } from "@honcho-ai/sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CredentialStore } from "../extensions/auth/credentials.js";
 import type { Credential } from "../extensions/auth/credentials.js";
+import type { DeviceCode, OAuthTokens } from "@honcho-ai/harness-plugin-core";
 import { OAuthError } from "../extensions/auth/oauth.js";
-import type {
-  AuthServer,
-  BrowserLogin,
-  DeviceCode,
-  TokenResponse,
-} from "../extensions/auth/oauth.js";
+import type { AuthServer, BrowserLogin, TokenResponse } from "../extensions/auth/oauth.js";
 import type { HonchoRuntime, RuntimePhase } from "../extensions/runtime.js";
 import { resolveSettings } from "../extensions/settings.js";
 import { LOGIN_ENTRY_TYPE } from "../extensions/ui/entries.js";
@@ -54,12 +50,20 @@ const TOKEN: TokenResponse = {
   scope: "write",
 };
 
+const TOKENS: OAuthTokens = {
+  accessToken: "hch-at-1",
+  refreshToken: "hch-rt-1",
+  accessExpiresAt: 1_900_000_000,
+  clientId: "pi-honcho",
+  scope: "write",
+};
+
 const CODE: DeviceCode = {
-  device_code: "dc",
-  user_code: "WDJB-MJHT",
-  verification_uri: "https://app.honcho.dev/device",
-  verification_uri_complete: "https://app.honcho.dev/device?user_code=WDJB-MJHT",
-  expires_in: 600,
+  deviceCode: "dc",
+  userCode: "WDJB-MJHT",
+  verificationUri: "https://app.honcho.dev/device",
+  verificationUriComplete: "https://app.honcho.dev/device?user_code=WDJB-MJHT",
+  expiresIn: 600,
   interval: 5,
 };
 
@@ -73,14 +77,12 @@ const deferred = <T>() => {
   return { promise, resolve, reject };
 };
 
-/** Polls until resolved, or rejects with OAuthError("cancelled") on abort, like the real poller. */
-const pollUntil = (result: Promise<TokenResponse>) =>
+/** Polls until resolved, or rejects when its sleep seam is cancelled, like core's poller. */
+const pollUntil = (result: Promise<OAuthTokens>) =>
   vi.fn(
-    (_as: AuthServer, _id: string, _code: DeviceCode, opts: { signal?: AbortSignal } = {}) =>
-      new Promise<TokenResponse>((resolve, reject) => {
-        opts.signal?.addEventListener("abort", () => reject(new OAuthError("cancelled")), {
-          once: true,
-        });
+    (_code: DeviceCode, opts: { sleep?: (ms: number) => Promise<void> }) =>
+      new Promise<OAuthTokens>((resolve, reject) => {
+        opts.sleep?.(60_000).catch(reject);
         result.then(resolve, reject);
       }),
   );
@@ -104,10 +106,10 @@ const fakeBrowserLogin = () => {
 
 const fakeDeps = (over: Partial<LoginDeps> = {}): LoginDeps => ({
   discover: vi.fn(async () => AS),
-  chooseClient: vi.fn(async () => ({ clientId: "honcho-pi" })),
+  chooseClient: vi.fn(async () => ({ clientId: "pi-honcho" })),
   startBrowserLogin: vi.fn(async () => fakeBrowserLogin().login),
   requestDeviceCode: vi.fn(async () => CODE),
-  pollDeviceToken: vi.fn(async () => TOKEN),
+  pollForToken: vi.fn(async () => TOKENS),
   openBrowser: vi.fn(),
   copy: vi.fn(async () => {}),
   probe: vi.fn(async () => 12),
@@ -121,7 +123,6 @@ const fakeTarget = () => ({
   endpoint: "api.honcho.dev",
   workspace: "claude_code",
   registeredClientId: (): string | undefined => undefined,
-  rememberClient: vi.fn<LoginTarget["rememberClient"]>(),
   setSigningIn: vi.fn<LoginTarget["setSigningIn"]>(),
 });
 
@@ -187,12 +188,12 @@ describe("driveLogin", () => {
 
   it("picker: shows a checking state, then runs the device flow", async () => {
     const discovered = deferred<AuthServer | null>();
-    const poll = deferred<TokenResponse>();
+    const poll = deferred<OAuthTokens>();
     const note = 'The approval page will say "Honcho CLI".';
     const deps = fakeDeps({
       discover: vi.fn(() => discovered.promise),
       chooseClient: vi.fn(async () => ({ clientId: "honcho-cli", note })),
-      pollDeviceToken: pollUntil(poll.promise),
+      pollForToken: pollUntil(poll.promise),
     });
     const target = fakeTarget();
     const view = newView();
@@ -211,12 +212,20 @@ describe("driveLogin", () => {
     expect(lines).toContain(` ${note}`);
     expect(deps.chooseClient).toHaveBeenCalledWith(AS, "device");
     expect(target.setSigningIn).toHaveBeenCalledWith(true);
-    poll.resolve(TOKEN);
-    await expect(done).resolves.toEqual({ kind: "oauth", token: TOKEN, clientId: "honcho-cli" });
+    poll.resolve({ ...TOKENS, clientId: "honcho-cli" });
+    await expect(done).resolves.toEqual({
+      kind: "oauth",
+      tokens: { ...TOKENS, clientId: "honcho-cli" },
+    });
+    expect(deps.requestDeviceCode).toHaveBeenCalledWith({
+      clientId: "honcho-cli",
+      source: "pi",
+      deviceUrl: AS.deviceAuthorizationEndpoint,
+    });
   });
 
   it("device: esc cancels polling", async () => {
-    const deps = fakeDeps({ pollDeviceToken: pollUntil(new Promise(() => {})) });
+    const deps = fakeDeps({ pollForToken: pollUntil(new Promise(() => {})) });
     const view = newView();
     const done = driveLogin(view, fakeTarget(), "device", deps);
     await flush();
@@ -227,7 +236,7 @@ describe("driveLogin", () => {
 
   it("device: maps a denial to the approval-page message", async () => {
     const deps = fakeDeps({
-      pollDeviceToken: vi.fn(async () =>
+      pollForToken: vi.fn(async () =>
         Promise.reject(new OAuthError("access_denied", "The user denied the request")),
       ),
     });
@@ -254,17 +263,19 @@ describe("driveLogin", () => {
     await expect(done).resolves.toEqual({ kind: "cancelled" });
   });
 
-  it("browser: remembers a registered client, opens the browser and accepts a pasted redirect", async () => {
+  it("browser: reuses the current grant's client, opens the browser and accepts a pasted redirect", async () => {
     const { login, result, submit, cancel } = fakeBrowserLogin();
     const deps = fakeDeps({
       chooseClient: vi.fn(async () => ({ clientId: "dyn-123", registered: true })),
       startBrowserLogin: vi.fn(async () => login),
     });
-    const target = fakeTarget();
+    const target = { ...fakeTarget(), registeredClientId: () => "dyn-123" };
     const view = newView();
     const done = driveLogin(view, target, "browser", deps);
     await flush();
-    expect(target.rememberClient).toHaveBeenCalledWith("dyn-123");
+    expect(deps.chooseClient).toHaveBeenCalledWith(AS, "browser", {
+      registeredClientId: "dyn-123",
+    });
     expect(deps.openBrowser).toHaveBeenCalledWith(login.authorizeUrl);
     expect(view.current).toBeInstanceOf(BrowserScreen);
     expect(strip(view.render(100))).toContain(" Callback on 127.0.0.1:53682 · times out in 5:00");
@@ -273,22 +284,15 @@ describe("driveLogin", () => {
     view.handleInput("\r");
     expect(submit).toHaveBeenCalledWith("http://127.0.0.1:53682/callback?code=abc&state=s");
     result.resolve(TOKEN);
-    await expect(done).resolves.toEqual({ kind: "oauth", token: TOKEN, clientId: "dyn-123" });
+    await expect(done).resolves.toEqual({
+      kind: "oauth",
+      tokens: expect.objectContaining({
+        accessToken: "hch-at-1",
+        refreshToken: "hch-rt-1",
+        clientId: "dyn-123",
+      }),
+    });
     expect(cancel).toHaveBeenCalled();
-  });
-
-  it("browser: does not re-remember a client it already registered", async () => {
-    const deps = fakeDeps({
-      chooseClient: vi.fn(async () => ({ clientId: "dyn-123", registered: true })),
-    });
-    const target = { ...fakeTarget(), registeredClientId: () => "dyn-123" };
-    const view = newView();
-    void driveLogin(view, target, "browser", deps);
-    await flush();
-    expect(deps.chooseClient).toHaveBeenCalledWith(AS, "browser", {
-      registeredClientId: "dyn-123",
-    });
-    expect(target.rememberClient).not.toHaveBeenCalled();
   });
 
   it("browser: esc closes the loopback server", async () => {
@@ -349,8 +353,6 @@ interface FakeStore {
   savePiKey: ReturnType<typeof vi.fn>;
   removePiKey: ReturnType<typeof vi.fn>;
   removeGrant: ReturnType<typeof vi.fn>;
-  rememberClient: ReturnType<typeof vi.fn>;
-  registeredClientId: () => string | undefined;
 }
 
 let dir: string;
@@ -363,12 +365,10 @@ afterEach(() => {
 
 const fakeStore = (): FakeStore => ({
   path: join(dir, "config.json"),
-  saveGrant: vi.fn(),
+  saveGrant: vi.fn(async () => {}),
   savePiKey: vi.fn(),
   removePiKey: vi.fn(),
   removeGrant: vi.fn(async () => {}),
-  rememberClient: vi.fn(),
-  registeredClientId: () => undefined,
 });
 
 const fakeRuntime = (
@@ -385,11 +385,12 @@ const fakeRuntime = (
     store: opts.store ?? fakeStore(),
     settings: {
       ...resolveSettings({}, {}),
-      peerName: "aakash",
+      peerName: "user",
       workspace: "claude_code",
       aiPeer: "pi",
     },
     file: {},
+    resolveSessionName: () => "s1",
     credential: opts.credential ?? null,
     connection: undefined,
     phase: opts.phase ?? "signed-out",
@@ -400,7 +401,7 @@ const fakeRuntime = (
     describeUnavailable: () => "api.honcho.dev is unreachable; Honcho memory is paused.",
     setPhase: vi.fn((phase: RuntimePhase) => {
       rt.phase = phase;
-      if (phase === "signed-out" || phase === "off" || phase === "connecting") {
+      if (phase === "signed-out" || phase === "connecting") {
         footer.set({ kind: phase });
       }
     }),
@@ -408,13 +409,8 @@ const fakeRuntime = (
   const restart = vi.fn(async () => {
     rt.phase = "connected";
     rt.active = true;
-    rt.connection = { sessionName: "aakash-demo" };
-    footer.set({
-      kind: "connected",
-      peer: "aakash",
-      workspace: "claude_code",
-      session: "aakash-demo",
-    });
+    rt.connection = { sessionName: "s1" };
+    footer.set({ kind: "connected", peer: "user", workspace: "claude_code", session: "s1" });
     opts.afterRestart?.(rt);
     return rt.connection;
   });
@@ -481,23 +477,22 @@ describe("runLogin", () => {
     expect(store.savePiKey).toHaveBeenCalledWith("hch-v3-goodkey1234");
     expect(restart).toHaveBeenCalled();
     expect(appendEntry).toHaveBeenCalledWith(LOGIN_ENTRY_TYPE, {
-      user: "aakash",
+      user: "user",
       method: "api key",
       endpoint: "api.honcho.dev",
       workspace: "claude_code",
-      peer: "aakash",
+      peer: "user",
       aiPeer: "pi",
-      session: "aakash-demo",
-      strategy: "per-directory",
+      session: "s1",
       savedTo: store.path,
-      sharedWith: "pi only",
     });
     expect(footer.current.kind).toBe("connected");
   });
 
-  it("saves an OAuth grant and notes, after the fact, a sign-in through the honcho-cli client", async () => {
+  it("saves pi's own OAuth grant, even one issued through the honcho-cli client", async () => {
     const { runtime, store, appendEntry } = fakeRuntime();
     const { ctx } = fakeCtx();
+    const cliTokens = { ...TOKENS, clientId: "honcho-cli" };
     await runLogin(
       ctx,
       runtime,
@@ -507,15 +502,15 @@ describe("runLogin", () => {
           clientId: "honcho-cli",
           note: 'The approval page will say "Honcho CLI".',
         })),
+        pollForToken: vi.fn(async () => cliTokens),
       }),
     );
-    expect(store.saveGrant).toHaveBeenCalledWith(TOKEN, "honcho-cli", runtime.settings.baseUrl);
+    expect(store.saveGrant).toHaveBeenCalledWith(cliTokens);
     expect(appendEntry).toHaveBeenCalledWith(
       LOGIN_ENTRY_TYPE,
       expect.objectContaining({
         method: "oauth",
-        sharedWith: "shared with the honcho CLI",
-        note: "Signed in with the honcho-cli client.",
+        note: 'The approval page said "Honcho CLI"; the sign-in is still pi\'s own.',
       }),
     );
   });
@@ -541,7 +536,7 @@ describe("runLogin", () => {
     await runLogin(ctx, runtime, "device", fakeDeps());
     expect(appendEntry).toHaveBeenCalledWith(
       LOGIN_ENTRY_TYPE,
-      expect.objectContaining({ session: "aakash-demo" }),
+      expect.objectContaining({ session: "s1" }),
     );
     expect(ui.notify).toHaveBeenCalledWith(
       "honcho: api.honcho.dev is unreachable; Honcho memory is paused.",
@@ -568,7 +563,7 @@ describe("runLogin", () => {
       ctx,
       runtime,
       "device",
-      fakeDeps({ pollDeviceToken: pollUntil(new Promise(() => {})) }),
+      fakeDeps({ pollForToken: pollUntil(new Promise(() => {})) }),
     );
     await flush();
     expect(footer.current.kind).toBe("signing-in");
@@ -588,7 +583,7 @@ describe("runLogin", () => {
       runtime,
       "device",
       fakeDeps({
-        pollDeviceToken: vi.fn(async () => Promise.reject(new OAuthError("expired_token"))),
+        pollForToken: vi.fn(async () => Promise.reject(new OAuthError("expired_token"))),
       }),
     );
     expect(store.saveGrant).not.toHaveBeenCalled();
@@ -608,18 +603,25 @@ describe("runLogin", () => {
     expect(ui.notify).toHaveBeenCalledWith(expect.stringMatching(/is not valid JSON/), "error");
   });
 
-  it("writes hosts.pi.apiKey with a real store, leaving the shared key alone", async () => {
+  it("writes the key to hosts.pi and asks once for the peer name, offering the agreed one", async () => {
     const path = join(dir, "config.json");
-    writeFileSync(path, JSON.stringify({ apiKey: "root-key" }));
+    writeFileSync(
+      path,
+      JSON.stringify({ apiKey: "root-key", hosts: { claude_code: { peerName: "user" } } }),
+    );
     const { runtime } = fakeRuntime({ store: new CredentialStore({ path, env: {} }) });
-    const { ctx, captured } = fakeCtx();
+    const { ctx, captured, ui } = fakeCtx();
     const done = runLogin(ctx, runtime, "key", fakeDeps());
     captured.view?.handleInput("hch-v3-goodkey1234");
     captured.view?.handleInput("\r");
     await done;
+    expect(ui.input).toHaveBeenCalledWith("Your name in Honcho (enter to accept)", "user");
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
       apiKey: "root-key",
-      hosts: { pi: { apiKey: "hch-v3-goodkey1234" } },
+      hosts: {
+        claude_code: { peerName: "user" },
+        pi: { apiKey: "hch-v3-goodkey1234", peerName: "user", schemaVersion: 2 },
+      },
     });
   });
 
@@ -643,7 +645,7 @@ describe("runLogin", () => {
     await runLogin(ctx, runtime, undefined, fakeDeps({ discover: vi.fn(async () => null) }));
     expect(ui.select).toHaveBeenCalledWith("Sign in to Honcho (api.honcho.dev)", ["API key"]);
     expect(store.savePiKey).toHaveBeenCalledWith("hch-v3-goodkey1234");
-    expect(ui.notify).toHaveBeenCalledWith("honcho: signed in to api.honcho.dev as aakash", "info");
+    expect(ui.notify).toHaveBeenCalledWith("honcho: signed in to api.honcho.dev as user", "info");
   });
 
   it("RPC device sign-in can be cancelled from the dialog", async () => {
@@ -653,7 +655,7 @@ describe("runLogin", () => {
       ctx,
       runtime,
       "device",
-      fakeDeps({ pollDeviceToken: pollUntil(new Promise(() => {})) }),
+      fakeDeps({ pollForToken: pollUntil(new Promise(() => {})) }),
     );
     expect(store.saveGrant).not.toHaveBeenCalled();
     expect(ui.notify).toHaveBeenCalledWith(
@@ -695,50 +697,29 @@ describe("runLogout", () => {
     expect(store.removeGrant).not.toHaveBeenCalled();
   });
 
-  it("never removes the shared apiKey and suggests /honcho off", async () => {
+  it("removes pi's own key and reports the sign-in it falls back to", async () => {
     const { runtime, store, restart } = fakeRuntime({
-      credential: { source: "shared-key", token: "t" },
-    });
-    const { ctx, ui } = fakeCtx();
-    await runLogout(ctx, runtime);
-    const [message, type] = ui.notify.mock.calls[0] ?? [];
-    expect(type).toBe("warning");
-    expect(message).toContain(`pi uses the apiKey in ${store.path}`);
-    expect(message).toContain("/honcho off");
-    expect(store.removePiKey).not.toHaveBeenCalled();
-    expect(restart).not.toHaveBeenCalled();
-  });
-
-  it("removes pi's own key and reports the shared key it falls back to", async () => {
-    const { runtime, store, restart } = fakeRuntime({
-      credential: { source: "pi-key", token: "t" },
-      afterRestart: (rt) => (rt.credential = { source: "shared-key", token: "s" }),
+      credential: { source: "apiKey", token: "t" },
+      afterRestart: (rt) => (rt.credential = { source: "oauth", token: "s" }),
     });
     const { ctx, ui } = fakeCtx();
     await runLogout(ctx, runtime);
     expect(store.removePiKey).toHaveBeenCalled();
     expect(restart).toHaveBeenCalled();
     expect(ui.notify).toHaveBeenCalledWith(
-      `honcho: signed out. pi now uses the shared apiKey in ${store.path}.`,
+      `honcho: removed pi's key. pi now uses its sign-in in ${store.path}.`,
       "info",
     );
   });
 
-  it("revokes the OAuth grant only after confirming", async () => {
+  it("revokes pi's own OAuth grant without asking, since nothing else shares it", async () => {
     const { runtime, store } = fakeRuntime({
       credential: { source: "oauth", token: "t" },
       afterRestart: signedOut,
     });
-    const declined = fakeCtx("tui", { confirm: vi.fn(async () => false) });
-    await runLogout(declined.ctx, runtime);
-    expect(declined.ui.confirm).toHaveBeenCalledWith(
-      "Sign out of Honcho?",
-      "This revokes the sign-in for pi and the honcho CLI, which share it.",
-    );
-    expect(store.removeGrant).not.toHaveBeenCalled();
-
     const { ctx, ui } = fakeCtx();
     await runLogout(ctx, runtime);
+    expect(ui.confirm).not.toHaveBeenCalled();
     expect(store.removeGrant).toHaveBeenCalledWith(runtime.settings.baseUrl);
     expect(ui.notify).toHaveBeenCalledWith("honcho: signed out of Honcho.", "info");
   });
@@ -752,7 +733,7 @@ describe("runLogout", () => {
     };
     const { runtime, restart } = fakeRuntime({
       store,
-      credential: { source: "pi-key", token: "t" },
+      credential: { source: "apiKey", token: "t" },
     });
     const { ctx, ui } = fakeCtx();
     await runLogout(ctx, runtime);
@@ -760,7 +741,7 @@ describe("runLogout", () => {
     expect(restart).not.toHaveBeenCalled();
   });
 
-  it("removes only hosts.pi.apiKey from a real config", async () => {
+  it("removes only hosts.pi.apiKey from a real config and ignores the top-level key", async () => {
     const path = join(dir, "config.json");
     writeFileSync(
       path,
@@ -779,11 +760,9 @@ describe("runLogout", () => {
     await runLogout(ctx, runtime);
     expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
       apiKey: "root-key",
-      hosts: { pi: { workspace: "claude_code" } },
+      hosts: { pi: { workspace: "claude_code", schemaVersion: 2 } },
     });
-    expect(ui.notify).toHaveBeenCalledWith(
-      `honcho: signed out. pi now uses the shared apiKey in ${path}.`,
-      "info",
-    );
+    // The top-level key is not pi's, so pi is now signed out
+    expect(ui.notify).toHaveBeenCalledWith("honcho: signed out of Honcho.", "info");
   });
 });

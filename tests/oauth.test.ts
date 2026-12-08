@@ -8,17 +8,13 @@ import {
   chooseClient,
   clientSupports,
   defaultRevocationEndpoint,
-  defaultTokenEndpoint,
   discover,
   pkcePair,
-  pollDeviceToken,
-  refreshTokens,
   registerClient,
-  requestDeviceCode,
   revokeToken,
   startBrowserLogin,
 } from "../extensions/auth/oauth.js";
-import type { AuthServer, DeviceCode, Fetch } from "../extensions/auth/oauth.js";
+import type { AuthServer, Fetch } from "../extensions/auth/oauth.js";
 
 const BASE = "https://api.honcho.test";
 
@@ -210,7 +206,11 @@ const probeServer = (supported: Record<string, string[]>, extra?: Handler) =>
   });
 
 describe("chooseClient", () => {
-  it("uses honcho-pi when the server has it", async () => {
+  it("uses the client prod registers for pi", () => {
+    expect(PI_CLIENT_ID).toBe("pi-honcho");
+  });
+
+  it("uses pi-honcho when the server has it", async () => {
     const { fetchImpl, calls } = probeServer({
       [PI_CLIENT_ID]: ["authorization_code", DEVICE_GRANT],
     });
@@ -312,334 +312,7 @@ describe("registerClient", () => {
   });
 });
 
-describe("requestDeviceCode", () => {
-  const deviceBody = {
-    device_code: "d".repeat(48),
-    user_code: "WDJB-MJHT",
-    verification_uri: "https://app.honcho.test/device",
-    verification_uri_complete: "https://app.honcho.test/device?user_code=WDJB-MJHT",
-    expires_in: 600,
-    interval: 5,
-  };
-
-  it("posts client_id, scope and source, and returns the fields", async () => {
-    const { fetchImpl, calls } = recorder(() => json(deviceBody));
-    expect(await requestDeviceCode(AS, "honcho-cli", { fetchImpl })).toEqual(deviceBody);
-    expect(calls[0]).toMatchObject({
-      url: AS.deviceAuthorizationEndpoint,
-      method: "POST",
-      form: { client_id: "honcho-cli", scope: "write", source: "pi" },
-    });
-  });
-
-  it("builds verification_uri_complete and defaults expiry and interval", async () => {
-    const { verification_uri_complete: _c, expires_in: _e, interval: _i, ...partial } = deviceBody;
-    const code = await requestDeviceCode(AS, "c", {
-      fetchImpl: recorder(() => json({ ...partial, user_code: "AB CD" })).fetchImpl,
-    });
-    expect(code.verification_uri_complete).toBe("https://app.honcho.test/device?user_code=AB%20CD");
-    expect(code.expires_in).toBe(600);
-    expect(code.interval).toBe(5);
-  });
-
-  it("maps 429 to rate_limited and rejects incomplete responses", async () => {
-    const limited = await rejection(
-      requestDeviceCode(AS, "c", {
-        fetchImpl: recorder(() => json({ error: "Rate limit exceeded: 5 per 1 minute" }, 429))
-          .fetchImpl,
-      }),
-    );
-    expect([limited.code, limited.status]).toEqual(["rate_limited", 429]);
-    expect(
-      (
-        await rejection(
-          requestDeviceCode(AS, "c", {
-            fetchImpl: recorder(() => json({ device_code: "d" })).fetchImpl,
-          }),
-        )
-      ).code,
-    ).toBe("invalid_response");
-    expect(
-      (
-        await rejection(
-          requestDeviceCode(AS, "c", {
-            fetchImpl: recorder(() => json({ error: "unauthorized_client" }, 400)).fetchImpl,
-          }),
-        )
-      ).code,
-    ).toBe("unauthorized_client");
-  });
-
-  it("refuses when the server has no device endpoint", async () => {
-    const { deviceAuthorizationEndpoint: _d, ...noDevice } = AS;
-    expect(
-      (
-        await rejection(
-          requestDeviceCode(noDevice, "c", { fetchImpl: recorder(() => json({})).fetchImpl }),
-        )
-      ).code,
-    ).toBe("unsupported_grant_type");
-  });
-});
-
-describe("pollDeviceToken", () => {
-  const code = (over: Partial<DeviceCode> = {}): DeviceCode => ({
-    device_code: "dev-code",
-    user_code: "ABCD-EFGH",
-    verification_uri: "https://app.honcho.test/device",
-    verification_uri_complete: "https://app.honcho.test/device?user_code=ABCD-EFGH",
-    expires_in: 600,
-    interval: 5,
-    ...over,
-  });
-
-  /** Fake clock: sleeping advances `now`. */
-  const clock = () => {
-    let t = 1_000_000;
-    const waits: number[] = [];
-    return {
-      waits,
-      now: () => t,
-      sleepImpl: async (ms: number, signal?: AbortSignal) => {
-        if (signal?.aborted) {
-          throw new OAuthError("cancelled");
-        }
-        waits.push(ms);
-        t += ms;
-      },
-    };
-  };
-
-  const scripted = (responses: (() => Response)[]) => {
-    let i = 0;
-    return recorder(() => {
-      const next = responses[i++];
-      if (!next) {
-        throw new Error("no more scripted responses");
-      }
-      return next();
-    });
-  };
-
-  it("waits 5, 5, 10 seconds across pending, slow_down, success", async () => {
-    const c = clock();
-    const { fetchImpl, calls } = scripted([
-      () => json({ error: "authorization_pending" }, 400),
-      () => json({ error: "slow_down" }, 400),
-      () => json(token()),
-    ]);
-    let polls = 0;
-    const result = await pollDeviceToken(AS, "honcho-cli", code(), {
-      fetchImpl,
-      now: c.now,
-      sleepImpl: c.sleepImpl,
-      onPoll: () => polls++,
-    });
-    expect(result).toEqual({ ...token(), config: {} });
-    expect(c.waits).toEqual([5_000, 5_000, 10_000]);
-    expect(polls).toBe(3);
-    expect(calls[0]).toMatchObject({
-      url: AS.tokenEndpoint,
-      form: { grant_type: DEVICE_GRANT, device_code: "dev-code", client_id: "honcho-cli" },
-    });
-  });
-
-  it("clamps the interval to 1..60 and caps slow_down at 60", async () => {
-    const c = clock();
-    const { fetchImpl } = scripted([() => json({ error: "slow_down" }, 400), () => json(token())]);
-    await pollDeviceToken(AS, "c", code({ interval: 58 }), {
-      fetchImpl,
-      now: c.now,
-      sleepImpl: c.sleepImpl,
-    });
-    expect(c.waits).toEqual([58_000, 60_000]);
-    const c2 = clock();
-    await pollDeviceToken(AS, "c", code({ interval: 0 }), {
-      fetchImpl: scripted([() => json(token())]).fetchImpl,
-      now: c2.now,
-      sleepImpl: c2.sleepImpl,
-    });
-    expect(c2.waits).toEqual([1_000]);
-  });
-
-  it("stops on denial", async () => {
-    const c = clock();
-    const { fetchImpl } = scripted([
-      () => json({ error: "access_denied", error_description: "The user denied the request" }, 400),
-    ]);
-    const error = await rejection(
-      pollDeviceToken(AS, "c", code(), { fetchImpl, now: c.now, sleepImpl: c.sleepImpl }),
-    );
-    expect([error.code, error.description]).toEqual([
-      "access_denied",
-      "The user denied the request",
-    ]);
-  });
-
-  it("stops on server-side expiry", async () => {
-    const c = clock();
-    const { fetchImpl } = scripted([() => json({ error: "expired_token" }, 400)]);
-    expect(
-      (
-        await rejection(
-          pollDeviceToken(AS, "c", code(), { fetchImpl, now: c.now, sleepImpl: c.sleepImpl }),
-        )
-      ).code,
-    ).toBe("expired_token");
-  });
-
-  it("gives up locally before the code expires", async () => {
-    const c = clock();
-    const { fetchImpl, calls } = recorder(() => json({ error: "authorization_pending" }, 400));
-    const error = await rejection(
-      pollDeviceToken(AS, "c", code({ expires_in: 12 }), {
-        fetchImpl,
-        now: c.now,
-        sleepImpl: c.sleepImpl,
-      }),
-    );
-    expect(error.code).toBe("expired_token");
-    expect(c.waits).toEqual([5_000, 5_000]);
-    expect(calls).toHaveLength(2);
-  });
-
-  it("tolerates connection blips and 5xx responses", async () => {
-    const c = clock();
-    let i = 0;
-    const fetchImpl: Fetch = async () => {
-      i += 1;
-      if (i === 1) {
-        throw new TypeError("fetch failed");
-      }
-      if (i === 2) {
-        return new Response("bad gateway", { status: 502 });
-      }
-      return json(token());
-    };
-    expect(
-      (await pollDeviceToken(AS, "c", code(), { fetchImpl, now: c.now, sleepImpl: c.sleepImpl }))
-        .access_token,
-    ).toBe("hch-at-1");
-    expect(c.waits).toEqual([5_000, 5_000, 5_000]);
-  });
-
-  it("stops on invalid_grant", async () => {
-    const c = clock();
-    const { fetchImpl } = scripted([
-      () => json({ error: "invalid_grant", error_description: "Invalid device code" }, 400),
-    ]);
-    expect(
-      (
-        await rejection(
-          pollDeviceToken(AS, "c", code(), { fetchImpl, now: c.now, sleepImpl: c.sleepImpl }),
-        )
-      ).code,
-    ).toBe("invalid_grant");
-  });
-
-  it("aborts promptly while sleeping, with the real timer", async () => {
-    const controller = new AbortController();
-    const { fetchImpl, calls } = recorder(() => json({ error: "authorization_pending" }, 400));
-    const pending = pollDeviceToken(AS, "c", code(), { fetchImpl, signal: controller.signal });
-    setTimeout(() => controller.abort(), 20);
-    const started = Date.now();
-    expect((await rejection(pending)).code).toBe("cancelled");
-    expect(Date.now() - started).toBeLessThan(1_000);
-    expect(calls).toHaveLength(0);
-  });
-
-  it("aborts an in-flight poll request", async () => {
-    const controller = new AbortController();
-    const fetchImpl: Fetch = (_input, init) =>
-      new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () =>
-          reject(new DOMException("aborted", "AbortError")),
-        );
-        setTimeout(() => controller.abort(), 10);
-      });
-    const sleepImpl = async () => {};
-    expect(
-      (
-        await rejection(
-          pollDeviceToken(AS, "c", code(), { fetchImpl, signal: controller.signal, sleepImpl }),
-        )
-      ).code,
-    ).toBe("cancelled");
-  });
-});
-
-describe("refreshTokens / revokeToken", () => {
-  it("posts the refresh form and parses the rotated pair", async () => {
-    const { fetchImpl, calls } = recorder(() => json(token(2)));
-    const result = await refreshTokens(`${BASE}/oauth/token`, "honcho-pi", "hch-rt-1", fetchImpl);
-    expect(result.refresh_token).toBe("hch-rt-2");
-    expect(calls[0]).toMatchObject({
-      url: `${BASE}/oauth/token`,
-      method: "POST",
-      form: { grant_type: "refresh_token", refresh_token: "hch-rt-1", client_id: "honcho-pi" },
-    });
-    expect(calls[0]?.headers.accept).toBe("application/json");
-  });
-
-  it("classifies refresh failures", async () => {
-    const dead = await rejection(
-      refreshTokens(
-        "t",
-        "c",
-        "r",
-        recorder(() => json({ error: "invalid_grant", error_description: "revoked" }, 400))
-          .fetchImpl,
-      ),
-    );
-    expect([dead.code, dead.permanent, dead.message]).toEqual([
-      "invalid_grant",
-      true,
-      "invalid_grant: revoked",
-    ]);
-    const server = await rejection(
-      refreshTokens(
-        "t",
-        "c",
-        "r",
-        recorder(() => new Response("<html>", { status: 503 })).fetchImpl,
-      ),
-    );
-    expect([server.code, server.permanent, server.status]).toEqual(["http_503", false, 503]);
-    const detail = await rejection(
-      refreshTokens(
-        "t",
-        "c",
-        "r",
-        recorder(() => json({ detail: "Missing API key" }, 401)).fetchImpl,
-      ),
-    );
-    expect([detail.code, detail.description]).toEqual(["http_401", "Missing API key"]);
-    expect(
-      (
-        await rejection(
-          refreshTokens("t", "c", "r", recorder(() => json({ token_type: "Bearer" })).fetchImpl),
-        )
-      ).code,
-    ).toBe("invalid_response");
-  });
-
-  it("defaults token fields the server leaves out", async () => {
-    const result = await refreshTokens(
-      "t",
-      "c",
-      "r",
-      recorder(() => json({ access_token: "a" })).fetchImpl,
-    );
-    expect(result).toEqual({
-      access_token: "a",
-      token_type: "Bearer",
-      expires_in: 3600,
-      refresh_token: undefined,
-      scope: undefined,
-      config: undefined,
-    });
-  });
-
+describe("revokeToken", () => {
   it("revokes with the refresh token hint and swallows failures", async () => {
     const { fetchImpl, calls } = recorder(() => json({}));
     await revokeToken(`${BASE}/oauth/revoke`, "honcho-cli", "hch-rt-9", fetchImpl);
@@ -654,9 +327,8 @@ describe("refreshTokens / revokeToken", () => {
     await expect(revokeToken("x", "c", "t", failing)).resolves.toBeUndefined();
   });
 
-  it("derives default endpoints from the host", () => {
-    expect(defaultTokenEndpoint(`${BASE}/`)).toBe(`${BASE}/oauth/token`);
-    expect(defaultRevocationEndpoint(BASE)).toBe(`${BASE}/oauth/revoke`);
+  it("derives the default endpoint from the host", () => {
+    expect(defaultRevocationEndpoint(`${BASE}/`)).toBe(`${BASE}/oauth/revoke`);
   });
 });
 
@@ -691,7 +363,7 @@ describe("startBrowserLogin", () => {
 
   const setup = async (handler: Handler = () => json(token()), timeoutMs?: number) => {
     const { fetchImpl, calls } = recorder(handler);
-    const login = await startBrowserLogin(AS, "honcho-pi", { fetchImpl, timeoutMs });
+    const login = await startBrowserLogin(AS, "pi-honcho", { fetchImpl, timeoutMs });
     const params = new URL(login.authorizeUrl).searchParams;
     const callback = (query: Record<string, string>) =>
       fetch(`${login.redirectUri}?${new URLSearchParams(query).toString()}`);
@@ -704,7 +376,7 @@ describe("startBrowserLogin", () => {
       expect(login.redirectUri).toBe(`http://127.0.0.1:${login.port}/callback`);
       expect(login.authorizeUrl.startsWith(`${AS.authorizationEndpoint}?`)).toBe(true);
       expect(Object.fromEntries(params)).toEqual({
-        client_id: "honcho-pi",
+        client_id: "pi-honcho",
         redirect_uri: login.redirectUri,
         scope: "write",
         response_type: "code",
@@ -734,7 +406,7 @@ describe("startBrowserLogin", () => {
     expect(calls[0]?.url).toBe(AS.tokenEndpoint);
     expect(form).toMatchObject({
       grant_type: "authorization_code",
-      client_id: "honcho-pi",
+      client_id: "pi-honcho",
       code: "auth-code-1",
       redirect_uri: login.redirectUri,
     });

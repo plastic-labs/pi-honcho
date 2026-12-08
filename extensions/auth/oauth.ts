@@ -3,11 +3,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { OAuthTokens } from "@honcho-ai/harness-plugin-core";
 
 export const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 export const SCOPE = "write";
 export const SOURCE = "pi";
-export const PI_CLIENT_ID = "honcho-pi";
+export const PI_CLIENT_ID = "pi-honcho";
 export const CLI_CLIENT_ID = "honcho-cli";
 export const BROWSER_TIMEOUT_MS = 300_000;
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -34,15 +35,6 @@ export interface TokenResponse {
   config?: Record<string, unknown>;
 }
 
-export interface DeviceCode {
-  device_code: string;
-  user_code: string;
-  verification_uri: string;
-  verification_uri_complete: string;
-  expires_in: number;
-  interval: number;
-}
-
 export class OAuthError extends Error {
   constructor(
     readonly code: string,
@@ -59,7 +51,8 @@ export class OAuthError extends Error {
   }
 }
 
-const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
+/** Rejects with `cancelled` when the signal fires; the device poll's sleep seam. */
+export const sleep = (ms: number, signal?: AbortSignal): Promise<void> =>
   new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new OAuthError("cancelled"));
@@ -174,6 +167,15 @@ const asToken = (body: Record<string, unknown>): TokenResponse => {
   };
 };
 
+/** A token response in the shape harness core stores in `hosts.pi.oauth`. */
+export const toTokens = (token: TokenResponse, clientId: string): OAuthTokens => ({
+  accessToken: token.access_token,
+  refreshToken: token.refresh_token ?? "",
+  accessExpiresAt: Math.floor(Date.now() / 1000) + token.expires_in,
+  clientId,
+  scope: token.scope ?? SCOPE,
+});
+
 /** Side-effect-free probe: does the client exist and hold this grant? */
 export const clientSupports = async (
   as: AuthServer,
@@ -230,7 +232,7 @@ export interface ClientChoice {
   registered?: boolean;
 }
 
-/** Picks the client for a flow: `honcho-pi` when seeded, else a fallback. */
+/** Picks the client for a flow: `pi-honcho` when seeded, else a fallback. */
 export const chooseClient = async (
   as: AuthServer,
   flow: "browser" | "device",
@@ -260,105 +262,6 @@ export const chooseClient = async (
     return { clientId: opts.registeredClientId, registered: true };
   }
   return { clientId: await registerClient(as, fetchImpl), registered: true };
-};
-
-// ── Device code (RFC 8628) ─────────────────────────────────────────────
-
-export const requestDeviceCode = async (
-  as: AuthServer,
-  clientId: string,
-  opts: { signal?: AbortSignal; fetchImpl?: Fetch } = {},
-): Promise<DeviceCode> => {
-  if (!as.deviceAuthorizationEndpoint) {
-    throw new OAuthError(
-      "unsupported_grant_type",
-      "device sign-in is not available on this server",
-    );
-  }
-  const result = await postForm(
-    as.deviceAuthorizationEndpoint,
-    { client_id: clientId, scope: SCOPE, source: SOURCE },
-    opts.fetchImpl ?? fetch,
-    opts.signal,
-  );
-  if (result.status !== 200) {
-    fail(result);
-  }
-  const b = result.body;
-  if (
-    typeof b.device_code !== "string" ||
-    typeof b.user_code !== "string" ||
-    typeof b.verification_uri !== "string"
-  ) {
-    throw new OAuthError("invalid_response", "incomplete device authorization response");
-  }
-  return {
-    device_code: b.device_code,
-    user_code: b.user_code,
-    verification_uri: b.verification_uri,
-    verification_uri_complete:
-      typeof b.verification_uri_complete === "string"
-        ? b.verification_uri_complete
-        : `${b.verification_uri}?user_code=${encodeURIComponent(b.user_code)}`,
-    expires_in: typeof b.expires_in === "number" ? b.expires_in : 600,
-    interval: typeof b.interval === "number" ? b.interval : 5,
-  };
-};
-
-export const pollDeviceToken = async (
-  as: AuthServer,
-  clientId: string,
-  code: DeviceCode,
-  opts: {
-    signal?: AbortSignal;
-    fetchImpl?: Fetch;
-    onPoll?: () => void;
-    sleepImpl?: typeof sleep;
-    now?: () => number;
-  } = {},
-): Promise<TokenResponse> => {
-  const fetchImpl = opts.fetchImpl ?? fetch;
-  const wait = opts.sleepImpl ?? sleep;
-  const now = opts.now ?? Date.now;
-  let interval = Math.min(Math.max(code.interval, 1), 60);
-  const deadline = now() + code.expires_in * 1000;
-  for (;;) {
-    if (now() + interval * 1000 >= deadline) {
-      throw new OAuthError("expired_token", "the code expired before it was approved");
-    }
-    // Sleeping after each response keeps spacing at interval + RTT, which the server checks
-    await wait(interval * 1000, opts.signal);
-    opts.onPoll?.();
-    let result: FormResult;
-    try {
-      result = await postForm(
-        as.tokenEndpoint,
-        { grant_type: DEVICE_GRANT, device_code: code.device_code, client_id: clientId },
-        fetchImpl,
-        opts.signal,
-      );
-    } catch (error) {
-      if (error instanceof OAuthError && error.code === "connection_error") {
-        continue;
-      }
-      throw error;
-    }
-    if (result.status === 200) {
-      return asToken(result.body);
-    }
-    // A gateway blip mid-approval should not end the sign-in
-    if (result.status >= 500) {
-      continue;
-    }
-    if (result.body.error === "authorization_pending") {
-      continue;
-    }
-    if (result.body.error === "slow_down") {
-      interval = Math.min(interval + 5, 60);
-      continue;
-    }
-    fail(result);
-  }
 };
 
 // ── Browser: authorization code + PKCE + loopback ────────────────────
@@ -577,25 +480,7 @@ export const openBrowser = (url: string): void => {
   }
 };
 
-// ── Refresh / revoke ─────────────────────────────────────────────────
-
-/** Always returns a rotated pair; persist it before using the access token. */
-export const refreshTokens = async (
-  tokenEndpoint: string,
-  clientId: string,
-  refreshToken: string,
-  fetchImpl: Fetch = fetch,
-): Promise<TokenResponse> => {
-  const r = await postForm(
-    tokenEndpoint,
-    { grant_type: "refresh_token", refresh_token: refreshToken, client_id: clientId },
-    fetchImpl,
-  );
-  if (r.status !== 200) {
-    fail(r);
-  }
-  return asToken(r.body);
-};
+// ── Revoke ─────────────────────────────────────────────────
 
 export const revokeToken = async (
   revocationEndpoint: string,
@@ -610,5 +495,4 @@ export const revokeToken = async (
   ).catch(() => {});
 };
 
-export const defaultTokenEndpoint = (host: string) => `${trimSlash(host)}/oauth/token`;
 export const defaultRevocationEndpoint = (host: string) => `${trimSlash(host)}/oauth/revoke`;

@@ -22,7 +22,8 @@ const expandKey = (): string => {
 export const registerRenderers = (pi: ExtensionAPI): void => {
   pi.registerEntryRenderer<StartEntryData>(START_ENTRY_TYPE, (entry, { expanded }, theme) => {
     const { data } = entry;
-    if (!data) {
+    // Entries from earlier versions carry no scopes and a summary this view no longer shows
+    if (!data || !Array.isArray(data.scopes)) {
       return undefined;
     }
     const opts = { expandKey: expandKey() };

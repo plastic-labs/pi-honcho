@@ -30,6 +30,9 @@ const MAX_ROW_LINES = 3;
 
 export type SearchScope = "session" | "workspace";
 
+/** Only what Honcho derived, not explicit facts restated from messages; `in`, since the query endpoint 500s on `ne`. */
+export const DERIVED_ONLY = { level: { in: ["deductive", "inductive", "contradiction"] } };
+
 // No minimum/maximum keywords: they make Anthropic send the tool non-strict, so execute clamps
 export const searchParameters = Type.Object({
   query: Type.String({ description: "What to look for, in plain words" }),
@@ -69,7 +72,7 @@ export interface SearchDetails {
 }
 
 export const SEARCH_DESCRIPTION = [
-  "Search Honcho, the user's persistent memory, for past messages and saved conclusions about the user.",
+  "Search Honcho, the user's persistent memory, for past messages and the conclusions Honcho derived about the user.",
   "Messages come from this session by default; set scope to 'workspace' to search every session.",
   "Conclusions are always searched across all sessions.",
   "Results come back most relevant first, without scores.",
@@ -134,7 +137,7 @@ export const runSearch = async (
           ? c.clients.fast.search(query, { limit })
           : c.session.search(query, { limit }),
         // Peer- and session-scoped keys can't query conclusions
-        c.userPeer.conclusions.query(query, limit).catch(() => []),
+        c.userPeer.conclusions.query(query, limit, undefined, DERIVED_ONLY).catch(() => []),
       ]),
     ),
     signal,

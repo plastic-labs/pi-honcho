@@ -9,11 +9,11 @@ importers:
   .:
     dependencies:
       '@honcho-ai/harness-plugin-core':
-        specifier: ^0.1.1
-        version: 0.1.1
+        specifier: ^0.2.0
+        version: 0.2.0
       '@honcho-ai/sdk':
-        specifier: ^2.5.1
-        version: 2.5.1
+        specifier: ^2.11.0
+        version: 2.11.0
     devDependencies:
       '@earendil-works/pi-coding-agent':
         specifier: 1.0.0
@@ -349,11 +349,11 @@ packages:
       '@modelcontextprotocol/sdk':
         optional: true
 
-  '@honcho-ai/harness-plugin-core@0.1.1':
-    resolution: {integrity: sha512-9V3pHgZFEd9C+5BjineAr9GZ/cqj1GvXoYDtUt4DmDPtUnkK1F1OHXpW/GsaJvQMPXd5/Cn/QaKZNhWQ4zgqqQ==}
+  '@honcho-ai/harness-plugin-core@0.2.0':
+    resolution: {integrity: sha512-Pw/Br+Huk3fLJADkqkZJBJ8bXszXG/G0/JW/yVwgyIuW764EVNKQL3bMzjjic53QuRL2ORaY6Wcvvow3psGrtg==}
 
-  '@honcho-ai/sdk@2.5.1':
-    resolution: {integrity: sha512-CYUy22D4+wnrLMLcuHfhLVhSOvuvv8wBievDfbMkT4B+PMAjuDlPVGdP+3/aWaKd2J+M6ufFD78jyavft9yZXw==}
+  '@honcho-ai/sdk@2.11.0':
+    resolution: {integrity: sha512-rIpOcInNkLqc+eRWwdgS+qi8mpZU2vOE3CxiegYmW0xrdRtJNXTFuQb3iR+cJ8ot5d72JIKri2C6K7F50Unsxg==}
 
   '@jridgewell/sourcemap-codec@1.5.5':
     resolution: {integrity: sha512-cYQ9310grqxueWbl+WuIUIaiUaDcj7WOq5fVhEljNVgRfOUhY9fy2zTvfoqWsnebh8Sl70VScFbICvJnLKB0Og==}
@@ -1859,9 +1859,9 @@ snapshots:
       - supports-color
       - utf-8-validate
 
-  '@honcho-ai/harness-plugin-core@0.1.1': {}
+  '@honcho-ai/harness-plugin-core@0.2.0': {}
 
-  '@honcho-ai/sdk@2.5.1':
+  '@honcho-ai/sdk@2.11.0':
     dependencies:
       zod: 4.0.0
 

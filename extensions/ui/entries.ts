@@ -1,26 +1,18 @@
-import type { PerTurnMode, ReasoningLevel, SessionStrategy, SettingSource } from "../settings.js";
+import type { SettingSource } from "../settings.js";
 
 export const STATUS_ENTRY_TYPE = "honcho-status";
 export const LOGIN_ENTRY_TYPE = "honcho-login";
 
 /** Right-hand column in the status panel and settings overlay. */
-export type ScopeTag = "shared" | "pi only" | "env";
+export type ScopeTag = "pi only" | "env" | "default";
 
-export const scopeTag = (source: SettingSource, sharedWhenDefault: boolean): ScopeTag =>
-  source === "env"
-    ? "env"
-    : source === "pi"
-      ? "pi only"
-      : source === "shared"
-        ? "shared"
-        : sharedWhenDefault
-          ? "shared"
-          : "pi only";
+export const scopeTag = (source: SettingSource): ScopeTag =>
+  source === "env" ? "env" : source === "pi" ? "pi only" : "default";
 
 export type AccountMethod = "oauth" | "api key" | "env key";
 
 export interface StatusSnapshot {
-  state: "connected" | "connecting" | "off" | "signed-out" | "expired" | "unreachable" | "error";
+  state: "connected" | "connecting" | "signed-out" | "expired" | "unreachable" | "error";
   endpoint: string;
   latencyMs?: number;
   error?: string;
@@ -33,15 +25,9 @@ export interface StatusSnapshot {
   };
   workspace: { value: string; scope: ScopeTag };
   peers: { user: string; ai: string; scope: ScopeTag };
-  session?: { name: string; strategy: SessionStrategy };
+  session?: { name: string; scopes: string[] };
   memory?: { conclusions?: number; peerCardFacts?: number; sessions?: number };
   queue?: { pending: number; inProgress: number };
-  injection: {
-    sessionStart: string[];
-    perTurn: PerTurnMode;
-    reasoning: ReasoningLevel;
-    maxConclusions: number;
-  };
   tools: string[];
   warnings: string[];
 }
@@ -54,9 +40,7 @@ export interface LoginEntryData {
   peer: string;
   aiPeer: string;
   session: string;
-  strategy: SessionStrategy;
   savedTo: string;
-  sharedWith: string;
   /** E.g. which OAuth client the grant was issued to. */
   note?: string;
 }

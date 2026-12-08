@@ -13,7 +13,6 @@ type State = StatusSnapshot["state"];
 const STATES: Record<State, { glyph: string; label: string; color: ThemeColor }> = {
   connected: { glyph: "●", label: "connected", color: "success" },
   connecting: { glyph: "◐", label: "connecting", color: "accent" },
-  off: { glyph: "○", label: "off", color: "dim" },
   "signed-out": { glyph: "○", label: "not signed in", color: "dim" },
   expired: { glyph: "▲", label: "sign-in expired", color: "warning" },
   unreachable: { glyph: "▲", label: "unreachable", color: "error" },
@@ -54,16 +53,6 @@ const queueParts = (queue: NonNullable<StatusSnapshot["queue"]>): string[] => {
     parts.push(`${formatCount(queue.inProgress)} in progress`);
   }
   return parts.length ? parts : ["idle"];
-};
-
-const perTurnValue = (injection: StatusSnapshot["injection"]): string => {
-  if (injection.perTurn === "chat") {
-    return `each turn: chat, ${injection.reasoning} reasoning`;
-  }
-  if (injection.perTurn === "context") {
-    return `each turn: context, ${count(injection.maxConclusions, "conclusion")}`;
-  }
-  return "each turn: off";
 };
 
 /** The `/honcho` status panel. */
@@ -111,8 +100,9 @@ export const formatStatusPanel = (
     ...scoped("workspace", styled(s.workspace.value), s.workspace.scope),
     ...scoped("peers", units([`${s.peers.user} (you)`, `${s.peers.ai} (agent)`]), s.peers.scope),
     ...(s.session
-      ? scoped("session", styled(s.session.name), s.session.strategy)
+      ? scoped("session", styled(s.session.name), "one per pi session")
       : row("session", [dim("—")])),
+    ...(s.session?.scopes.length ? row("scopes", units(s.session.scopes)) : []),
     "",
   );
 
@@ -124,10 +114,8 @@ export const formatStatusPanel = (
     );
   }
 
-  const start = s.injection.sessionStart.length ? s.injection.sessionStart.join(", ") : "off";
   lines.push(
-    ...row("injection", styled(`session start: ${start}`)),
-    ...row("", styled(perTurnValue(s.injection))),
+    ...row("injection", styled("session start: directives, peer card")),
     ...row("tools", s.tools.length ? units(s.tools) : ["none"]),
     "",
   );
@@ -145,12 +133,7 @@ export const formatStatusPanel = (
     lines.push("");
   }
 
-  const commands = [
-    "/honcho login",
-    "/honcho logout",
-    "/honcho config",
-    s.state === "off" ? "/honcho on" : "/honcho off",
-  ];
+  const commands = ["/honcho login", "/honcho logout", "/honcho config"];
   lines.push(...wrapWords(units(commands, dim), edge - pad.length).map((line) => `${pad}${line}`));
   return lines;
 };

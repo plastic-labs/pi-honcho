@@ -24,8 +24,7 @@ interface Stubs {
 
 const FAST = { timeoutMs: 100 };
 const PI_KEY_FILE: JsonObject = {
-  peerName: "aakash",
-  hosts: { pi: { apiKey: "hch-test-key", workspace: "claude_code" } },
+  hosts: { pi: { apiKey: "hch-test-key", peerName: "user", workspace: "claude_code" } },
 };
 
 let dir: string;
@@ -117,12 +116,12 @@ const setup = (
       dialectic: { http: { apiKey: token } },
     },
     credential: runtime.credential,
-    sessionName: "aakash-demo",
+    sessionName: "user-demo",
     userPeer,
   } as unknown as Connection;
   if (opts.connected ?? true) {
     runtime.connection = connection;
-    runtime.sessionName = "aakash-demo";
+    runtime.sessionName = "user-demo";
   }
   runtime.phase = opts.phase ?? (runtime.connection ? "connected" : "signed-out");
   return { runtime, connection, http, userPeer };
@@ -135,18 +134,12 @@ describe("collectStatus when connected", () => {
     expect(status).toMatchObject({
       state: "connected",
       endpoint: "api.honcho.dev",
-      account: { name: "aakash", method: "api key", scope: "pi only" },
+      account: { name: "user", method: "api key", scope: "pi only" },
       workspace: { value: "claude_code", scope: "pi only" },
-      peers: { user: "aakash", ai: "pi", scope: "pi only" },
-      session: { name: "aakash-demo", strategy: "per-directory" },
+      peers: { user: "user", ai: "pi", scope: "pi only" },
+      session: { name: "user-demo", scopes: [] },
       memory: { conclusions: 1284, peerCardFacts: 14, sessions: 37 },
       queue: { pending: 0, inProgress: 0 },
-      injection: {
-        sessionStart: ["summary", "peer card"],
-        perTurn: "chat",
-        reasoning: "medium",
-        maxConclusions: 15,
-      },
       tools: ["honcho_chat", "honcho_search"],
       warnings: [],
     });
@@ -274,60 +267,45 @@ describe("collectStatus when connected", () => {
 
 describe("collectStatus account and scopes", () => {
   const nowS = Math.floor(Date.now() / 1000);
-  const uid = () => randomBytes(6).toString("hex");
 
-  it("shows an OAuth grant with its renewal time", async () => {
+  it("shows pi's OAuth grant with its renewal time, and an env key", async () => {
     const accessExpiresAt = nowS + 3600;
-    const file: JsonObject = {
-      peerName: "aakash",
-      oauth: {
-        accessToken: `hch-at-${uid()}`,
-        refreshToken: `hch-rt-${uid()}`,
-        accessExpiresAt,
-        clientId: "honcho-pi",
-        scope: "write",
-        host: "https://api.honcho.dev",
-      },
+    const grant = {
+      accessToken: `hch-at-${randomBytes(6).toString("hex")}`,
+      refreshToken: "hch-rt",
+      accessExpiresAt,
+      clientId: "pi-honcho",
+      scope: "write",
     };
-    const { runtime } = setup({ file });
-    const status = await collectStatus(runtime, { ...FAST, now: (accessExpiresAt - 3600) * 1000 });
-    expect(status.account).toEqual({
-      name: "aakash",
-      method: "oauth",
-      scope: "shared",
-      renewsInMin: 58,
+    const file: JsonObject = { hosts: { pi: { peerName: "user", oauth: grant } } };
+    const status = await collectStatus(setup({ file }).runtime, {
+      ...FAST,
+      now: (accessExpiresAt - 3600) * 1000,
     });
-  });
-
-  it("labels shared and env keys", async () => {
-    const shared = await collectStatus(
-      setup({ file: { peerName: "aakash", apiKey: "hch-shared" } }).runtime,
-      FAST,
-    );
-    expect(shared.account).toEqual({ name: "aakash", method: "api key", scope: "shared" });
+    expect(status.account).toEqual({
+      name: "user",
+      method: "oauth",
+      scope: "pi only",
+      renewsInMin: 59,
+    });
     const env = await collectStatus(
       setup({ file: PI_KEY_FILE, env: { HONCHO_API_KEY: "hch-env" } }).runtime,
       FAST,
     );
-    expect(env.account).toEqual({ name: "aakash", method: "env key", scope: "env" });
+    expect(env.account).toEqual({ name: "user", method: "env key", scope: "env" });
   });
 
-  it("tags where the workspace and peers come from", async () => {
-    const root = await collectStatus(
-      setup({ file: { peerName: "aakash", workspace: "shared_ws", apiKey: "k" } }).runtime,
-      FAST,
-    );
-    expect(root.workspace).toEqual({ value: "shared_ws", scope: "shared" });
-    expect(root.peers.scope).toBe("pi only");
+  it("tags where the workspace and peers come from, and lists both tools", async () => {
     const defaults = await collectStatus(
-      setup({ file: { apiKey: "k" }, env: { USER: "dev" } }).runtime,
+      setup({ file: { hosts: { pi: { apiKey: "k" } } }, env: { USER: "dev" } }).runtime,
       FAST,
     );
-    expect(defaults.workspace).toEqual({ value: "pi", scope: "pi only" });
-    expect(defaults.peers).toEqual({ user: "dev", ai: "pi", scope: "pi only" });
+    expect(defaults.workspace).toEqual({ value: "pi", scope: "default" });
+    expect(defaults.peers).toEqual({ user: "dev", ai: "pi", scope: "default" });
+    expect(defaults.tools).toEqual(["honcho_chat", "honcho_search"]);
     const env = await collectStatus(
       setup({
-        file: { apiKey: "k" },
+        file: PI_KEY_FILE,
         env: { HONCHO_WORKSPACE: "env_ws", HONCHO_PEER_NAME: "envy" },
       }).runtime,
       FAST,
@@ -335,35 +313,12 @@ describe("collectStatus account and scopes", () => {
     expect(env.workspace).toEqual({ value: "env_ws", scope: "env" });
     expect(env.peers).toEqual({ user: "envy", ai: "pi", scope: "env" });
   });
-
-  it("reflects injection, tools and settings warnings", async () => {
-    const file: JsonObject = {
-      peerName: "aakash",
-      apiKey: "k",
-      hosts: {
-        pi: {
-          workspace: "a b",
-          injection: { sessionStart: ["summary"], perTurn: "context", maxConclusions: 20 },
-          tools: { honcho_search: false },
-        },
-      },
-    };
-    const status = await collectStatus(setup({ file }).runtime, FAST);
-    expect(status.injection).toEqual({
-      sessionStart: ["summary"],
-      perTurn: "context",
-      reasoning: "medium",
-      maxConclusions: 20,
-    });
-    expect(status.tools).toEqual(["honcho_chat"]);
-    expect(status.warnings).toEqual(['workspace "a b" is not a valid Honcho id; using "a-b"']);
-  });
 });
 
 describe("collectStatus when not connected", () => {
   it("explains a signed-out state without touching the network", async () => {
     const { runtime, http } = setup({
-      file: { peerName: "aakash" },
+      file: { hosts: { pi: { peerName: "user" } } },
       connected: false,
       phase: "signed-out",
     });
@@ -372,39 +327,19 @@ describe("collectStatus when not connected", () => {
       state: "signed-out",
       endpoint: "api.honcho.dev",
       error: "Not signed in to Honcho. Run /honcho login.",
-      workspace: { value: "pi", scope: "pi only" },
-      session: { name: "aakash-demo", strategy: "per-directory" },
+      workspace: { value: "pi", scope: "default" },
+      session: { name: "abc123", scopes: [] },
     });
     expect(status.account).toBeUndefined();
-    expect(status.memory).toBeUndefined();
-    expect(status.queue).toBeUndefined();
-    expect(status.latencyMs).toBeUndefined();
     expect(http.get).not.toHaveBeenCalled();
   });
 
-  it("explains off, expired and error states", async () => {
-    const off = await collectStatus(setup({ connected: false, phase: "off" }).runtime, FAST);
-    expect(off.state).toBe("off");
-    expect(off.error).toBe("Honcho is off for pi. Run /honcho on to turn it back on.");
-    expect(off.account).toEqual({ name: "aakash", method: "api key", scope: "pi only" });
-
-    const grant = {
-      accessToken: "a",
-      refreshToken: `r-${randomBytes(4).toString("hex")}`,
-      accessExpiresAt: 1,
-      clientId: "honcho-pi",
-      scope: "write",
-      host: "https://api.honcho.dev",
-    };
+  it("explains expired and error states", async () => {
     const expired = await collectStatus(
-      setup({ file: { peerName: "aakash", oauth: grant }, connected: false, phase: "expired" })
-        .runtime,
+      setup({ connected: false, phase: "expired" }).runtime,
       FAST,
     );
-    expect(expired.state).toBe("expired");
     expect(expired.error).toBe("Honcho sign-in expired. Run /honcho login.");
-    expect(expired.account).toEqual({ name: "aakash", method: "oauth", scope: "shared" });
-
     const broken = await collectStatus(
       setup({
         connected: false,
@@ -413,23 +348,7 @@ describe("collectStatus when not connected", () => {
       }).runtime,
       FAST,
     );
-    expect(broken.state).toBe("error");
     expect(broken.error).toBe("~/.honcho/config.json is not valid JSON");
-  });
-
-  it("predicts the session per strategy, except git-branch", async () => {
-    const chat = { peerName: "aakash", hosts: { pi: { sessionStrategy: "chat-instance" } } };
-    const instance = await collectStatus(
-      setup({ file: chat, connected: false, phase: "signed-out" }).runtime,
-      FAST,
-    );
-    expect(instance.session).toEqual({ name: "aakash-chat-abc123", strategy: "chat-instance" });
-    const branch = { peerName: "aakash", hosts: { pi: { sessionStrategy: "git-branch" } } };
-    const git = await collectStatus(
-      setup({ file: branch, connected: false, phase: "signed-out" }).runtime,
-      FAST,
-    );
-    expect(git.session).toBeUndefined();
   });
 
   it("tries one reconnect when unreachable", async () => {

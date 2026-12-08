@@ -2,6 +2,14 @@
 
 All notable changes to `@honcho-ai/pi-honcho` are documented in this file.
 
+## [1.1.0] - unreleased
+
+- One Honcho session per pi session, joined to repo and host scopes when created. Session start injects directives and the peer card. Each turn still asks Honcho about the prompt, at 1.0.1's defaults; `context` mode is removed. `honcho_chat` takes `query`, `scope`, `workspace` and `reasoning_level`; conclusion search returns derived conclusions only.
+- Every message is saved, one-word replies included; slash commands and extension-started runs are not. A message over 24k characters is split into parts that join back to the exact text; 1.0.1 dropped the whitespace at each split. Both peers join with Honcho's default observation.
+- Config is `hosts.pi` only (`apiKey` or pi's own `oauth`, `peerName`, `workspace`, `aiPeer`, `baseUrl`), moved there from older files on startup. Removed: `/honcho on`/`off`, session strategies and the injection and tool settings.
+- A sign-in through the honcho CLI's grant is no longer shared: pi asks you to sign in once and keeps its own grant in `hosts.pi`. Device sign-in uses pi's own client (`pi-honcho`) instead of falling back to the CLI's.
+- `HONCHO_URL`, `HONCHO_ENDPOINT` and `HONCHO_WORKSPACE_ID` still work for this release, with a warning; use `HONCHO_BASE_URL` and `HONCHO_WORKSPACE`. `HONCHO_ENABLED=false` still turns pi-honcho off for this release; remove or disable the extension in pi instead.
+
 ## [1.0.1] - 2026-10-06
 
 ### Changed

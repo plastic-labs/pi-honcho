@@ -1,7 +1,7 @@
 import type {
-  BeforeAgentStartEvent,
   BeforeAgentStartEventResult,
   ExtensionAPI,
+  ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { UploadQueue, extractMessages, toInputs, uploadBatches } from "./capture.js";
 import { registerCommands } from "./commands.js";
@@ -14,18 +14,36 @@ import {
   shouldSkipPrompt,
 } from "./memory.js";
 import { HonchoRuntime } from "./runtime.js";
-import { TURN_BUDGET_MS } from "./settings.js";
+import { log } from "./log.js";
+import { TURN_BUDGET_MS, disabledByEnv } from "./settings.js";
 import { registerTools } from "./tools.js";
 import { PendingTurn } from "./ui/pending.js";
 import { registerRenderers } from "./ui/renderers.js";
 
-const recallLabel = (mode: "chat" | "context"): string =>
-  mode === "chat" ? "checking memory" : "loading context";
+/** A session pi just created, or forked into a new id; resumed and reloaded ones already exist. */
+const isNewSession = (reason: string, ctx: ExtensionContext): boolean => {
+  if (reason === "fork") {
+    return true;
+  }
+  try {
+    return !ctx.sessionManager.getEntries().some((entry) => entry.type === "message");
+  } catch {
+    return false;
+  }
+};
 
 export default function honcho(pi: ExtensionAPI): void {
+  if (disabledByEnv()) {
+    log("disabled", {
+      reason:
+        "HONCHO_ENABLED=false is deprecated and will be removed; uninstall or disable the extension in pi instead",
+    });
+    return;
+  }
   const runtime = new HonchoRuntime(pi);
   const uploads = new UploadQueue((error) => {
     runtime.lastError = `saving messages failed: ${errorMessage(error)}`;
+    runtime.log("messages.failed", { error: errorMessage(error) });
   });
   const pending = new PendingTurn();
 
@@ -49,14 +67,15 @@ export default function honcho(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("session_start", (_event, ctx) => {
-    runtime.start(ctx);
+  pi.on("session_start", (event, ctx) => {
+    runtime.start(ctx, { newSession: isNewSession(event.reason, ctx) });
   });
 
   pi.on("model_select", (event) => {
     runtime.setModel(event.model.id);
   });
 
+  // Directives and the peer card from session start, then a dialectic recall for the prompt
   pi.on("before_agent_start", async (event) => {
     const raw = typed;
     typed = undefined;
@@ -65,77 +84,62 @@ export default function honcho(pi: ExtensionAPI): void {
       typed: raw?.text ?? event.prompt,
       fromExtension: raw?.source === "extension",
     };
-    if (runtime.phase === "off" || runtime.phase === "signed-out" || runtime.phase === "error") {
+    if (runtime.phase === "signed-out" || runtime.phase === "error") {
       return;
     }
-    const { perTurn } = runtime.settings.injection;
     const query = turn.typed;
-    const skip = perTurn === "off" || turn.fromExtension || shouldSkipPrompt(query);
-    const recall = skip ? undefined : recallLabel(perTurn);
-    pending.show(runtime.ctx, event.prompt, recall ?? "loading memory");
+    const recall = !turn.fromExtension && !shouldSkipPrompt(query);
+    if (recall || !runtime.connection || !runtime.startup) {
+      pending.show(runtime.ctx, event.prompt, recall ? "checking memory" : "loading memory");
+    }
     try {
-      return await prepareTurn(event, query, recall);
+      const deadline = Date.now() + TURN_BUDGET_MS;
+      const remaining = () => Math.max(0, deadline - Date.now());
+      const connection = await runtime.ready(TURN_BUDGET_MS);
+      if (!connection) {
+        return;
+      }
+      const startup = await runtime.startupReady(Math.min(remaining(), 10_000));
+      // Set on every turn: skipping it once makes pi emit a patch that removes the section
+      event.systemPromptOptions.sections[SECTION_NAME] = formatSection(
+        startup ?? { peerCard: null },
+        { peer: runtime.settings.peerName, scopes: runtime.scopes },
+      );
+      return recall ? await recallTurn(query, remaining()) : undefined;
     } finally {
       pending.settle();
     }
   });
 
-  /** Injects the session-start section and, when `recall` names a label, per-turn memory. */
-  const prepareTurn = async (
-    event: BeforeAgentStartEvent,
+  /** The per-turn dialectic recall as a custom message; a failure or timeout only warns. */
+  const recallTurn = async (
     query: string,
-    recall: string | undefined,
+    budgetMs: number,
   ): Promise<BeforeAgentStartEventResult | undefined> => {
-    const deadline = Date.now() + TURN_BUDGET_MS;
-    const remaining = () => Math.max(0, deadline - Date.now());
-
-    const connection = await runtime.ready(remaining());
-    if (!connection) {
-      return;
-    }
-    const startup = await runtime.startupReady(Math.min(remaining(), 10_000));
-    if (startup && (startup.peerCard.length || startup.summary)) {
-      // Rebuilt each turn so the tool hints follow /honcho config
-      event.systemPromptOptions.sections[SECTION_NAME] = formatSection(startup, {
-        peer: runtime.settings.peerName,
-        session: connection.sessionName,
-        tools: runtime.settings.tools,
-      });
-    }
-
-    if (!recall) {
-      return;
-    }
     try {
-      const result = await runtime.footer.working(recall, () =>
+      const result = await runtime.footer.working("checking memory", () =>
         withTimeout(
-          runtime.call(
-            (c) =>
-              recallForTurn(
-                { userPeer: c.userPeer, dialecticPeer: c.dialecticPeer },
-                runtime.settings,
-                query,
-              ),
-            {
-              quiet: true,
-            },
-          ),
-          remaining(),
+          runtime.call((c) => recallForTurn(c.dialecticPeer, runtime.settings.peerName, query), {
+            quiet: true,
+          }),
+          budgetMs,
         ),
       );
+      runtime.log("recall.done", { words: result?.details.words ?? 0 });
       if (!result) {
-        return;
+        return undefined;
       }
       return {
         message: {
           customType: TURN_MESSAGE_TYPE,
           content: result.content,
-          display: runtime.settings.injection.showPerTurn,
+          display: true,
           details: result.details,
         },
       };
     } catch (error) {
       const timedOut = (error as Error)?.name === "TurnTimeoutError";
+      runtime.log("recall.failed", { error: errorMessage(error), timedOut });
       runtime.safe(() =>
         runtime.ctx?.ui.notify(
           timedOut
@@ -159,14 +163,9 @@ export default function honcho(pi: ExtensionAPI): void {
     const prompt = turn ? { ...turn, extensionTexts } : undefined;
     turn = undefined;
     extensionTexts = [];
-    const { phase, settings } = runtime;
-    if (
-      !settings.enabled ||
-      !settings.saveMessages ||
-      phase === "off" ||
-      phase === "signed-out" ||
-      phase === "error"
-    ) {
+    const { phase } = runtime;
+    // A run another extension started is a system run, not the user's conversation
+    if (phase === "signed-out" || phase === "error" || prompt?.fromExtension) {
       return;
     }
     const messages = extractMessages(event.messages, prompt);
@@ -176,7 +175,13 @@ export default function honcho(pi: ExtensionAPI): void {
     const meta = { source: "pi", pi_session: runtime.ctx?.sessionManager.getSessionId() ?? "" };
     uploads.enqueue(() =>
       runtime.call(async (c) => {
-        await uploadBatches(c.session, toInputs(c, messages, meta));
+        const inputs = toInputs(c, messages, meta);
+        await uploadBatches(c.session, inputs);
+        runtime.log("messages.saved", {
+          session: c.sessionName,
+          messages: messages.length,
+          chunks: inputs.length,
+        });
       }),
     );
   });

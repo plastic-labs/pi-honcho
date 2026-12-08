@@ -158,9 +158,8 @@ describe("chunkText", () => {
       expect(part.length).toBeLessThanOrEqual(MAX_CHUNK);
       expect(part.length).toBeLessThan(25_000);
     });
-    // Nothing but the separators is lost
-    const joined = parts.map((p) => p.replace(/^\[Part \d+\/\d+\] /, "")).join("\n");
-    expect(joined.replace(/\n/g, "")).toBe(text.replace(/\n/g, ""));
+    // Nothing is lost: the parts join back to the exact text
+    expect(parts.map((p) => p.replace(/^\[Part \d+\/\d+\] /, "")).join("")).toBe(text);
   });
 
   it("falls back to spaces, then a hard cut", () => {
@@ -169,8 +168,9 @@ describe("chunkText", () => {
     expect(byWord.length).toBeGreaterThan(1);
     for (const part of byWord) {
       expect(part.length).toBeLessThanOrEqual(MAX_CHUNK);
-      expect(part.replace(/^\[Part \d+\/\d+\] /, "")).toMatch(/^w\d+( w\d+)*$/);
+      expect(part.replace(/^\[Part \d+\/\d+\] /, "")).toMatch(/^w\d+( w\d+)* ?$/);
     }
+    expect(byWord.map((p) => p.replace(/^\[Part \d+\/\d+\] /, "")).join("")).toBe(words);
     const blob = "z".repeat(60_000);
     const hard = chunkText(blob);
     expect(hard.map((p) => p.length)).toEqual([
@@ -179,6 +179,16 @@ describe("chunkText", () => {
       60_000 - 2 * (MAX_CHUNK - 16) + 11,
     ]);
     expect(hard.map((p) => p.replace(/^\[Part \d+\/\d+\] /, "")).join("")).toBe(blob);
+  });
+
+  it("keeps whitespace at a split, byte for byte", () => {
+    const text = `${"a".repeat(20_000)}  \n\n  ${"b".repeat(20_000)}   ${"c".repeat(9_000)}`;
+    const parts = chunkText(text);
+    expect(parts.length).toBe(3);
+    for (const part of parts) {
+      expect(part.length).toBeLessThanOrEqual(MAX_CHUNK);
+    }
+    expect(parts.map((p) => p.replace(/^\[Part \d+\/\d+\] /, "")).join("")).toBe(text);
   });
 
   it("keeps two-digit part prefixes under the limit", () => {
@@ -232,23 +242,9 @@ describe("toInputs", () => {
     ]);
   });
 
-  it("turns off deriver reasoning for trivial user replies only", () => {
-    const inputs = toInputs(
-      target(),
-      [
-        { role: "user", text: "ok" },
-        { role: "user", text: "Go ahead!" },
-        { role: "user", text: "ok, but rename it first" },
-        { role: "assistant", text: "ok" },
-      ],
-      {},
-    );
-    expect(inputs.map((i) => i.configuration)).toEqual([
-      { reasoning: { enabled: false } },
-      { reasoning: { enabled: false } },
-      undefined,
-      undefined,
-    ]);
+  it("leaves deriver reasoning on for one-word replies", () => {
+    const inputs = toInputs(target(), [{ role: "user", text: "ok" }], {});
+    expect(inputs.map((i) => i.configuration)).toEqual([undefined]);
   });
 
   it("chunks long messages into several inputs", () => {

@@ -1,9 +1,16 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { migrateHost, piHonchoReader } from "@honcho-ai/harness-plugin-core";
 import type { Session } from "@honcho-ai/sdk";
 import { AuthenticationError, Peer, ServerError, TimeoutError } from "@honcho-ai/sdk";
 import { CredentialStore, SignInExpiredError } from "./auth/credentials.js";
 import type { Credential } from "./auth/credentials.js";
-import { ConfigParseError, displayPath, getConfigPath, readConfigStrict } from "./config-file.js";
+import {
+  ConfigParseError,
+  HOST,
+  displayPath,
+  getConfigPath,
+  readConfigStrict,
+} from "./config-file.js";
 import type { JsonObject } from "./config-file.js";
 import {
   classify,
@@ -15,10 +22,17 @@ import {
   withTimeout,
 } from "./honcho.js";
 import type { Clients } from "./honcho.js";
+import { log, logPath } from "./log.js";
 import { START_ENTRY_TYPE, fetchStartupMemory } from "./memory.js";
 import type { StartEntryData, StartupMemory } from "./memory.js";
-import { deriveSessionName, sessionsMap } from "./session-name.js";
-import { endpointLabel, resolveSettings } from "./settings.js";
+import { sessionNameFor, sessionScopes } from "./session-name.js";
+import {
+  DEAD_HOST_KEYS,
+  TIMEOUT_MS,
+  endpointLabel,
+  resolveSettings,
+  withLegacyEnv,
+} from "./settings.js";
 import type { PiSettings } from "./settings.js";
 import { FooterStatus } from "./ui/status.js";
 
@@ -39,7 +53,6 @@ export interface Connection {
 
 export type RuntimePhase =
   | "idle"
-  | "off"
   | "signed-out"
   | "connecting"
   | "connected"
@@ -55,6 +68,10 @@ export class HonchoRuntime {
   file: JsonObject = {};
   credential: Credential | null = null;
   sessionName: string | undefined;
+  /** This session's repo and host scopes, named in the directives. */
+  scopes: string[] = [];
+  /** Settings `migrateHost` moved into `hosts.pi` at startup. */
+  migrated: string[] = [];
   connection: Connection | undefined;
   startup: StartupMemory | undefined;
   conclusions: number | undefined;
@@ -69,7 +86,12 @@ export class HonchoRuntime {
   /** The token that last failed auth, so a sign-in elsewhere can be noticed. */
   private failedToken: string | undefined;
   private model: string | undefined;
-  private branch: string | undefined;
+  /** pi started a new session, so its Honcho session is new and joins the repo and host scopes. */
+  private newSession = false;
+  private migrationStarted = false;
+  private legacyEnvLogged = false;
+  /** The startup config move; connect() and ready() wait for it so they never read the old shape. */
+  private migrating: Promise<void> | undefined;
 
   constructor(readonly pi: ExtensionAPI) {
     this.store = new CredentialStore();
@@ -89,14 +111,37 @@ export class HonchoRuntime {
   }
 
   /** Attach to the session and connect in the background; never awaits the network. */
-  start(ctx: ExtensionContext): void {
+  start(ctx: ExtensionContext, opts: { newSession?: boolean } = {}): void {
     this.ctx = ctx;
     this.model = ctx.model?.id;
+    this.newSession = opts.newSession ?? false;
     this.footer.attach(ctx);
     void this.restart();
   }
 
-  /** Re-reads config and credentials, then reconnects if signed in and enabled. */
+  /** Moves an older config's settings into `hosts.pi` on the first start; never throws. */
+  private migrate(): Promise<void> | undefined {
+    if (this.migrationStarted) {
+      return undefined;
+    }
+    this.migrationStarted = true;
+    this.migrating = migrateHost(this.store.path, HOST, DEAD_HOST_KEYS, piHonchoReader)
+      .then(
+        (changed) => {
+          this.migrated = changed;
+          if (changed.length) {
+            this.log("config.migrated", { changed });
+          }
+        },
+        (error: unknown) => this.log("config.migrate_failed", { error: errorMessage(error) }),
+      )
+      .finally(() => {
+        this.migrating = undefined;
+      });
+    return this.migrating;
+  }
+
+  /** Re-reads config and credentials, then reconnects if signed in. */
   async restart(): Promise<Connection | undefined> {
     if (this.disposed) {
       return undefined;
@@ -107,13 +152,21 @@ export class HonchoRuntime {
     this.connecting = undefined;
     this.failedToken = undefined;
     this.clearReconnect();
+    const { generation } = this;
+    const migration = this.migrate();
+    if (migration) {
+      await migration;
+      if (this.stale(generation)) {
+        return undefined;
+      }
+    }
     if (!this.load()) {
       return undefined;
     }
     return this.connect();
   }
 
-  /** Returns false when there is nothing to connect (off, signed out, unreadable config). */
+  /** Returns false when there is nothing to connect (signed out, unreadable config). */
   load(): boolean {
     try {
       this.file = readConfigStrict(this.store.path);
@@ -129,12 +182,9 @@ export class HonchoRuntime {
       return false;
     }
     this.settings = resolveSettings(this.file);
+    this.logLegacyEnv();
     this.credential = this.store.resolve(this.settings.baseUrl);
     this.syncTools();
-    if (!this.settings.enabled) {
-      this.setPhase("off");
-      return false;
-    }
     if (!this.credential) {
       this.setPhase("signed-out");
       return false;
@@ -146,7 +196,7 @@ export class HonchoRuntime {
     return true;
   }
 
-  /** Picks up settings that need no reconnect (injection, tools); reconnects when connection fields changed. */
+  /** Reconnects when a connection field or the credential changed. */
   async refreshSettings(): Promise<void> {
     const before = this.settings;
     const credentialBefore = this.credential?.token;
@@ -159,14 +209,10 @@ export class HonchoRuntime {
     }
     const next = resolveSettings(file);
     const reconnect =
-      next.enabled !== before.enabled ||
       next.baseUrl !== before.baseUrl ||
       next.workspace !== before.workspace ||
       next.peerName !== before.peerName ||
       next.aiPeer !== before.aiPeer ||
-      next.sessionStrategy !== before.sessionStrategy ||
-      next.injection.sessionStart.summary !== before.injection.sessionStart.summary ||
-      next.injection.sessionStart.peerCard !== before.injection.sessionStart.peerCard ||
       this.store.resolve(next.baseUrl)?.token !== credentialBefore;
     if (reconnect) {
       await this.restart();
@@ -182,7 +228,10 @@ export class HonchoRuntime {
     if (this.connection) {
       return Promise.resolve(this.connection);
     }
-    if (!this.settings.enabled || this.phase === "off" || this.phase === "signed-out") {
+    if (this.migrating) {
+      return this.migrating.then(() => this.connect());
+    }
+    if (this.phase === "signed-out") {
       return Promise.resolve(undefined);
     }
     if (!this.connecting) {
@@ -204,6 +253,11 @@ export class HonchoRuntime {
 
   /** Waits for an in-flight connect, bounded by `ms`. */
   async ready(ms: number): Promise<Connection | undefined> {
+    if (this.migrating) {
+      const started = Date.now();
+      await withTimeout(this.migrating, ms).catch(() => undefined);
+      ms = Math.max(0, ms - (Date.now() - started));
+    }
     if (this.connection) {
       return this.connection;
     }
@@ -237,13 +291,16 @@ export class HonchoRuntime {
         return undefined;
       }
       this.credential = credential;
-      const sessionName = await this.resolveSessionName();
+      const sessionName = this.resolveSessionName();
+      const scopes = await this.resolveScopes();
+      // Scopes are attached only when the session is created; re-attaching would backfill it
+      const attach = this.newSession && scopes.length > 0;
       const build = async (token: string, current: Credential): Promise<Connection> => {
         const clients = createClients({
           token,
           baseUrl: settings.baseUrl,
           workspace: settings.workspace,
-          timeoutMs: settings.timeoutMs,
+          timeoutMs: TIMEOUT_MS,
           model: this.model,
         });
         const [userPeer, aiPeer] = await Promise.all([
@@ -258,8 +315,10 @@ export class HonchoRuntime {
           undefined,
           () => Promise.resolve(),
         );
+        // Both peers join with Honcho's defaults: each observes itself, not the other
         const session = await clients.fast.session(sessionName, {
-          peers: [userPeer, [aiPeer, { observeMe: false }]],
+          peers: [userPeer, aiPeer],
+          ...(attach ? { scopes } : {}),
         });
         return {
           clients,
@@ -279,10 +338,7 @@ export class HonchoRuntime {
           if (!(error instanceof AuthenticationError) || credential.source !== "oauth") {
             throw error;
           }
-          const fresh = await this.store.fresh(settings.baseUrl, {
-            force: true,
-            failedToken: credential.token,
-          });
+          const fresh = await this.store.fresh(settings.baseUrl);
           if (!fresh || fresh.token === credential.token) {
             throw error;
           }
@@ -299,6 +355,15 @@ export class HonchoRuntime {
       this.connection = connection;
       this.credential = connection.credential;
       this.sessionName = sessionName;
+      this.scopes = scopes;
+      this.log("connected", {
+        workspace: settings.workspace,
+        session: sessionName,
+        peers: [settings.peerName, settings.aiPeer],
+        scopesAttached: attach ? scopes : [],
+        credential: connection.credential.source,
+      });
+      this.newSession = false;
       this.lastError = undefined;
       this.failedToken = undefined;
       this.setPhase("connected");
@@ -326,43 +391,35 @@ export class HonchoRuntime {
     }
   }
 
-  private async resolveSessionName(): Promise<string> {
+  /** The Honcho session is pi's session id, sanitized. */
+  resolveSessionName(): string {
+    const id = this.ctx?.sessionManager.getSessionId() ?? `pi-${process.pid}`;
+    return sessionNameFor(id);
+  }
+
+  private async resolveScopes(): Promise<string[]> {
     const cwd = this.ctx?.cwd ?? process.cwd();
-    if (this.settings.sessionStrategy === "git-branch") {
-      const result = await this.pi
-        .exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, timeout: 3_000 })
-        .catch(() => undefined);
-      this.branch = result && result.code === 0 ? result.stdout.trim() || undefined : undefined;
-    }
-    return deriveSessionName({
-      strategy: this.settings.sessionStrategy,
-      cwd,
-      peerName: this.settings.peerName,
-      sessions: sessionsMap(this.file),
-      branch: this.branch,
-      instanceId: this.ctx?.sessionManager.getSessionId(),
-    });
+    const result = await this.pi
+      .exec("git", ["rev-parse", "--git-common-dir"], { cwd, timeout: 3_000 })
+      .catch(() => undefined);
+    const commonDir = result && result.code === 0 ? result.stdout.trim() || undefined : undefined;
+    return sessionScopes(cwd, commonDir);
   }
 
   private async loadStartup(connection: Connection): Promise<void> {
-    const { settings } = this;
-    const startup = await fetchStartupMemory(connection, settings, connection.sessionName);
+    const startup = await fetchStartupMemory(connection);
     if (this.disposed || this.connection !== connection) {
       return;
     }
     this.startup = startup;
-    const { summary, peerCard } = settings.injection.sessionStart;
-    if (settings.injection.showSessionStart && (summary || peerCard)) {
-      const data: StartEntryData = {
-        peer: settings.peerName,
-        session: connection.sessionName,
-        peerCard: startup.peerCard,
-        summary: startup.summary,
-        peerCardSelected: peerCard,
-        summarySelected: summary,
-      };
-      this.safe(() => this.pi.appendEntry(START_ENTRY_TYPE, data));
-    }
+    this.log("session_start.loaded", { peerCardFacts: startup.peerCard?.length ?? null });
+    const data: StartEntryData = {
+      peer: this.settings.peerName,
+      session: connection.sessionName,
+      scopes: this.scopes,
+      peerCard: startup.peerCard,
+    };
+    this.safe(() => this.pi.appendEntry(START_ENTRY_TYPE, data));
   }
 
   /** Resolves when startup memory has loaded, bounded by `ms`. */
@@ -460,10 +517,7 @@ export class HonchoRuntime {
       if (tokenOf(clients) !== used) {
         return fn();
       }
-      const fresh = await this.store.fresh(this.settings.baseUrl, {
-        force: true,
-        failedToken: used,
-      });
+      const fresh = await this.store.fresh(this.settings.baseUrl);
       if (!fresh || fresh.token === used) {
         throw error;
       }
@@ -476,8 +530,6 @@ export class HonchoRuntime {
 
   describeUnavailable(): string {
     switch (this.phase) {
-      case "off":
-        return "Honcho is off for pi. Run /honcho on to turn it back on.";
       case "signed-out":
         return "Not signed in to Honcho. Run /honcho login.";
       case "expired":
@@ -496,6 +548,7 @@ export class HonchoRuntime {
       return;
     }
     this.lastError = errorMessage(error);
+    this.log("error", { error: this.lastError, phase: this.phase });
     const kind = error instanceof SignInExpiredError ? "expired" : classify(error);
     if (kind === "expired" || kind === "auth") {
       this.failedToken = this.credential?.token;
@@ -522,7 +575,7 @@ export class HonchoRuntime {
     }
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
-      if (this.phase !== "unreachable" || !this.settings.enabled) {
+      if (this.phase !== "unreachable") {
         return;
       }
       const probe = this.connection ? this.call((c) => c.userPeer.getCard()) : this.connect();
@@ -550,9 +603,6 @@ export class HonchoRuntime {
       this.lastError = message;
     }
     switch (phase) {
-      case "off":
-        this.footer.set({ kind: "off" });
-        break;
       case "signed-out":
         this.footer.set({ kind: "signed-out" });
         break;
@@ -591,16 +641,11 @@ export class HonchoRuntime {
     this.safe(() => {
       const active = new Set(this.pi.getActiveTools());
       const usable =
-        this.settings.enabled &&
         this.credential !== null &&
-        this.phase !== "off" &&
         this.phase !== "signed-out" &&
         this.phase !== "expired" &&
         this.phase !== "error";
-      const want = {
-        [TOOL_NAMES.chat]: usable && this.settings.tools.chat,
-        [TOOL_NAMES.search]: usable && this.settings.tools.search,
-      };
+      const want = { [TOOL_NAMES.chat]: usable, [TOOL_NAMES.search]: usable };
       let changed = false;
       for (const [name, on] of Object.entries(want)) {
         if (on && !active.has(name)) {
@@ -622,6 +667,29 @@ export class HonchoRuntime {
     if (this.connection) {
       setModel(this.connection.clients, model);
     }
+  }
+
+  /** One log line per process when a 1.0.x env name is still set. */
+  private logLegacyEnv(): void {
+    if (this.legacyEnvLogged) {
+      return;
+    }
+    this.legacyEnvLogged = true;
+    const { deprecated } = withLegacyEnv(process.env);
+    if (deprecated.length) {
+      this.log("config.deprecated_env", { warnings: deprecated });
+    }
+  }
+
+  /** Appends to the size-capped log beside the config file. */
+  log(event: string, detail: Record<string, unknown> = {}): void {
+    let piSession: string | undefined;
+    try {
+      piSession = this.ctx?.sessionManager.getSessionId();
+    } catch {
+      // Stale ctx after session replacement
+    }
+    log(event, { pi_session: piSession, ...detail }, logPath(this.store.path));
   }
 
   /** Runs a pi API call that may throw once the session has been replaced. */

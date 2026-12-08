@@ -1,5 +1,4 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { strategyLabel } from "../../session-name.js";
 import type { LoginEntryData } from "../entries.js";
 import { field, fit, styled, units } from "./layout.js";
 import type { RenderOptions } from "./layout.js";
@@ -23,14 +22,8 @@ export const formatLoginEntry = (
     ...row("endpoint", styled(data.endpoint)),
     ...row("workspace", styled(data.workspace)),
     ...row("peers", units([`${data.peer} (you)`, `${data.aiPeer} (agent)`])),
-    ...row("session", [
-      ...styled(data.session),
-      ...styled(`· ${strategyLabel(data.strategy)}`, dim),
-    ]),
-    ...row("saved to", [
-      ...styled(data.savedTo),
-      ...(data.sharedWith ? styled(`· ${data.sharedWith}`, dim) : []),
-    ]),
+    ...row("session", [...styled(data.session), ...styled("· one per pi session", dim)]),
+    ...row("saved to", [...styled(data.savedTo), ...styled("· hosts.pi", dim)]),
   ];
   if (data.note) {
     lines.push(...field(`${pad}  `, styled(data.note, dim), edge));
