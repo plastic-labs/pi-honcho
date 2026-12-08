@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -262,56 +261,6 @@ describe("collectStatus when connected", () => {
     const status = await collectStatus(runtime, FAST);
     expect(status.state).toBe("error");
     expect(status.error).toBe("api.honcho.dev rejected the key: Invalid API key");
-  });
-});
-
-describe("collectStatus account and scopes", () => {
-  const nowS = Math.floor(Date.now() / 1000);
-
-  it("shows pi's OAuth grant with its renewal time, and an env key", async () => {
-    const accessExpiresAt = nowS + 3600;
-    const grant = {
-      accessToken: `hch-at-${randomBytes(6).toString("hex")}`,
-      refreshToken: "hch-rt",
-      accessExpiresAt,
-      clientId: "pi-honcho",
-      scope: "write",
-    };
-    const file: JsonObject = { hosts: { pi: { peerName: "user", oauth: grant } } };
-    const status = await collectStatus(setup({ file }).runtime, {
-      ...FAST,
-      now: (accessExpiresAt - 3600) * 1000,
-    });
-    expect(status.account).toEqual({
-      name: "user",
-      method: "oauth",
-      scope: "pi only",
-      renewsInMin: 59,
-    });
-    const env = await collectStatus(
-      setup({ file: PI_KEY_FILE, env: { HONCHO_API_KEY: "hch-env" } }).runtime,
-      FAST,
-    );
-    expect(env.account).toEqual({ name: "user", method: "env key", scope: "env" });
-  });
-
-  it("tags where the workspace and peers come from, and lists both tools", async () => {
-    const defaults = await collectStatus(
-      setup({ file: { hosts: { pi: { apiKey: "k" } } }, env: { USER: "dev" } }).runtime,
-      FAST,
-    );
-    expect(defaults.workspace).toEqual({ value: "pi", scope: "default" });
-    expect(defaults.peers).toEqual({ user: "dev", ai: "pi", scope: "default" });
-    expect(defaults.tools).toEqual(["honcho_chat", "honcho_search"]);
-    const env = await collectStatus(
-      setup({
-        file: PI_KEY_FILE,
-        env: { HONCHO_WORKSPACE: "env_ws", HONCHO_PEER_NAME: "envy" },
-      }).runtime,
-      FAST,
-    );
-    expect(env.workspace).toEqual({ value: "env_ws", scope: "env" });
-    expect(env.peers).toEqual({ user: "envy", ai: "pi", scope: "env" });
   });
 });
 

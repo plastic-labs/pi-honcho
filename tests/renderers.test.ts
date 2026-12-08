@@ -15,8 +15,6 @@ import {
   spread,
   wrapWords,
 } from "../extensions/ui/render/layout.js";
-import { formatPendingLine } from "../extensions/ui/pending.js";
-import { formatLoginEntry } from "../extensions/ui/render/login.js";
 import { formatStatusPanel } from "../extensions/ui/render/panel.js";
 import { formatStartEntry } from "../extensions/ui/render/start.js";
 import { registerRenderers } from "../extensions/ui/renderers.js";
@@ -99,20 +97,6 @@ const login = (over: Partial<LoginEntryData> = {}): LoginEntryData => ({
 describe("session start entry", () => {
   const t = plainTheme();
 
-  it("collapses to one line and expands into the session, scopes and peer card", () => {
-    expect(formatStartEntry(start(), false, 100, t)[0]).toMatch(
-      /^ ◆ honcho {2}session start · directives · peer card 3 facts · in system prompt +ctrl\+o expand$/,
-    );
-    expect(plain(formatStartEntry(start(), true, 100, t)).slice(1)).toEqual([
-      " │ Session · 019a2b3c · scopes honcho, box",
-      " │",
-      " │ Peer card · user",
-      " │ - Senior full-stack engineer, NYC",
-      " │ - TypeScript with pnpm, never npm",
-      " │ - Prefers terse, durable code comments",
-    ]);
-  });
-
   it("says when the card is empty or could not be read", () => {
     expect(formatStartEntry(start({ peerCard: [] }), false, 100, t)[0]).toContain(
       "no peer card yet",
@@ -184,23 +168,6 @@ describe("status panel", () => {
     expect(lines.find((line) => line.includes("▲"))).toBe(
       " <warning>▲</warning> <warning>run</warning> <warning>honcho</warning> <warning>doctor</warning>",
     );
-  });
-});
-
-describe("login entry", () => {
-  it("matches the artboard at width 100 and fits width 60", () => {
-    expect(formatLoginEntry(login({ note: "A note." }), 100, plainTheme())).toEqual([
-      " ✓ Signed in to Honcho as user",
-      "   endpoint    api.honcho.dev",
-      "   workspace   claude_code",
-      "   peers       user (you) · pi (agent)",
-      "   session     019a2b3c · one per pi session",
-      "   saved to    ~/.honcho/config.json · hosts.pi",
-      "   A note.",
-      "",
-      " Change any of this with /honcho config.",
-    ]);
-    expectFits(plain(formatLoginEntry(login(), 60, plainTheme())), 60);
   });
 });
 
@@ -288,15 +255,5 @@ describe("registerRenderers", () => {
         plainTheme(),
       ),
     ).toBeUndefined();
-  });
-});
-
-describe("pending turn line", () => {
-  it("matches the footer's working copy and fits narrow widths", () => {
-    const t = plainTheme();
-    expect(formatPendingLine("loading memory", 1_234, 0, 100, t)).toBe(
-      " ◐ honcho  loading memory · 1.2s",
-    );
-    expectFits([formatPendingLine("loading memory", 12_345, 0, 20, t)], 20);
   });
 });

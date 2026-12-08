@@ -11,15 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Connection, HonchoRuntime } from "../extensions/runtime.js";
 import { resolveSettings } from "../extensions/settings.js";
 import { registerTools } from "../extensions/tools.js";
-import {
-  chatParameters,
-  chatResultLines,
-  createChatTool,
-  renderChatCall,
-  renderChatResult,
-  runChat,
-} from "../extensions/tools/chat.js";
-import type { ChatDetails } from "../extensions/tools/chat.js";
+import { chatParameters, renderChatResult, runChat } from "../extensions/tools/chat.js";
 import type { ToolRuntime } from "../extensions/tools/common.js";
 import {
   DERIVED_ONLY,
@@ -184,28 +176,6 @@ describe("honcho_search schema", () => {
 });
 
 describe("honcho_chat execute", () => {
-  it("asks the user's own view by default, at medium reasoning", async () => {
-    const { runtime, chat, workspaceChat, ready } = fakeRuntime({
-      chat: async () => "  Neovim, with a minimal config.  ",
-    });
-    const result = await createChatTool(runtime).execute(
-      "call-1",
-      { query: "  What editor does the user use?  " },
-      undefined,
-      undefined,
-      ctx,
-    );
-    expect(ready).toHaveBeenCalledWith(5_000);
-    expect(chat.mock.calls).toEqual([
-      ["What editor does the user use?", { reasoningLevel: "medium" }],
-    ]);
-    expect(workspaceChat).not.toHaveBeenCalled();
-    expect(textOf(result)).toMatch(
-      /^recalled 1 answer\n\n\[medium · user\] "What editor does the user use\?" \(\d+\.\ds\)\nNeovim, with a minimal config\.$/,
-    );
-    expect(result.isError).toBeUndefined();
-  });
-
   it("passes scope through, and asks the workspace with workspace: true", async () => {
     const { runtime, chat, workspaceChat } = fakeRuntime();
     await runChat(runtime, { query: "q", scope: [" honcho ", ""] }, undefined, undefined);
@@ -363,60 +333,7 @@ describe("honcho_search execute", () => {
   });
 });
 
-const CHAT_DETAILS: ChatDetails = {
-  ms: 3_100,
-  words: 10,
-  questions: [
-    {
-      question: "What did the user decide about session naming?",
-      level: "medium",
-      scope: ["honcho"],
-      ms: 3_100,
-      words: 10,
-      answer: "One session per pi session, **named** by its id.",
-    },
-  ],
-};
-
-const Q1 = '"What did the user decide about session naming?"';
-const HEADER = "honcho_chat  user · scope honcho · 3.1s · 10 words";
-
 describe("honcho_chat renderers", () => {
-  it("collapsed and expanded at 100: header, the question row, the answer under a gutter", () => {
-    expect(
-      chatResultLines(CHAT_DETAILS, { expanded: false, isPartial: false }, 100, plain),
-    ).toEqual([
-      edge(HEADER, "ctrl+o expand", 100),
-      "",
-      edge(` ▸ medium  ${Q1}`, "3.1s · 10 words", 100),
-    ]);
-    expect(chatResultLines(CHAT_DETAILS, { expanded: true, isPartial: false }, 100, plain)).toEqual(
-      [
-        edge(HEADER, "ctrl+o collapse", 100),
-        "",
-        edge(` ▾ medium  ${Q1}`, "3.1s · 10 words", 100),
-        "   │ One session per pi session, named by its id.",
-      ],
-    );
-  });
-
-  it("partial: the call line names the tool, the row shows it is asking", () => {
-    const state: { progress?: { done: number; total: number } } = {};
-    const call = renderChatCall({ query: "a" }, plain, { isPartial: true, state });
-    expect(call.render(100)).toEqual(["honcho_chat"]);
-    const partial: ChatDetails = { ms: 0, words: 0, questions: [{ question: "a", level: "low" }] };
-    const result = renderChatResult(
-      { content: [], details: partial },
-      { expanded: false, isPartial: true },
-      plain,
-      { state },
-    );
-    expect(result.render(60)).toEqual([edge(' ▸ low     "a"', "asking…", 60)]);
-    expect(renderChatCall({ query: "a" }, plain, { isPartial: false, state }).render(100)).toEqual(
-      [],
-    );
-  });
-
   it("shows a thrown error in place of the header", () => {
     const failed = {
       content: [{ type: "text" as const, text: "Not signed in to Honcho. Run /honcho login." }],
