@@ -1,13 +1,11 @@
 import {
   chmodSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
   statSync,
-  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,15 +15,11 @@ import {
   ConfigParseError,
   HOST,
   displayPath,
-  ensureHostBlock,
   getConfigPath,
-  getPath,
   hostBlock,
   readConfig,
   readConfigStrict,
-  setPath,
-  updateConfig,
-  withConfigLock,
+  updateHost,
   writeConfigAtomic,
 } from "../extensions/config-file.js";
 import type { JsonObject } from "../extensions/config-file.js";
@@ -46,8 +40,6 @@ const write = (content: string) => {
   mkdirSync(join(dir, ".honcho"), { recursive: true });
   writeFileSync(path, content);
 };
-
-const lockDir = () => join(dir, ".honcho", ".pi-honcho.lock");
 
 describe("getConfigPath", () => {
   it("honors HONCHO_CONFIG_PATH verbatim", () => {
@@ -139,70 +131,55 @@ describe("writeConfigAtomic", () => {
   });
 });
 
-describe("updateConfig", () => {
-  it("preserves unknown root keys, other hosts and unknown keys inside hosts.pi", () => {
+describe("updateHost", () => {
+  it("changes only hosts.pi, marks it schema 2 and keeps everything else", () => {
     const original = {
       apiKey: "root-key",
-      environmentUrl: "https://api.honcho.dev",
-      statusline: "on",
-      sessions: { "/a": "aakash-a" },
-      oauth: {
-        accessToken: "at",
-        refreshToken: "rt",
-        accessExpiresAt: 1,
-        clientId: "honcho-cli",
-        scope: "write",
-        host: "h",
-      },
+      oauth: { accessToken: "at", refreshToken: "rt", accessExpiresAt: 1, clientId: "honcho-cli" },
       hosts: {
-        claude_code: { enabled: true, injection: { perTurn: ["dialectic"] }, rememberTool: true },
-        hermes: { sessionStrategy: "global" },
+        claude_code: { injection: { perTurn: ["dialectic"] } },
         pi: { workspace: "claude_code", aiPeer: "pi", futureKey: { x: 1 } },
       },
     };
     write(JSON.stringify(original));
-    const result = updateConfig((config) => {
-      ensureHostBlock(config).enabled = false;
-    }, path);
-    const onDisk = JSON.parse(readFileSync(path, "utf8")) as JsonObject;
+    updateHost({ peerName: "user", aiPeer: undefined }, path);
     const expected = structuredClone(original) as JsonObject;
-    (expected.hosts as { pi: JsonObject }).pi.enabled = false;
-    expect(onDisk).toEqual(expected);
-    expect(result).toEqual(expected);
+    (expected.hosts as { pi: JsonObject }).pi = {
+      workspace: "claude_code",
+      futureKey: { x: 1 },
+      peerName: "user",
+      schemaVersion: 2,
+    };
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual(expected);
   });
 
-  it("refuses to write over a file that does not parse", () => {
+  it("starts a block not migrated yet from what 1.0.1 read, and drops its key on a server move", () => {
+    write(
+      JSON.stringify({ apiKey: "top-key", baseUrl: "http://127.0.0.1:18012", hosts: { pi: {} } }),
+    );
+    const pi = () => JSON.parse(readFileSync(path, "utf8")).hosts.pi;
+    updateHost({ peerName: "user" }, path);
+    expect(pi()).toEqual({
+      apiKey: "top-key",
+      baseUrl: "http://127.0.0.1:18012",
+      peerName: "user",
+      schemaVersion: 2,
+    });
+    updateHost({ baseUrl: "http://127.0.0.1:9000" }, path);
+    expect(pi()).toEqual({ baseUrl: "http://127.0.0.1:9000", peerName: "user", schemaVersion: 2 });
+  });
+
+  it("refuses to write over a file that does not parse or is newer than it understands", () => {
     write("{oops");
-    let called = false;
-    expect(() =>
-      updateConfig(() => {
-        called = true;
-      }, path),
-    ).toThrow(ConfigParseError);
-    expect(called).toBe(false);
+    expect(() => updateHost({ peerName: "user" }, path)).toThrow(ConfigParseError);
     expect(readFileSync(path, "utf8")).toBe("{oops");
-  });
-
-  it("creates the file when missing", () => {
-    updateConfig((config) => {
-      config.peerName = "aakash";
-    }, path);
-    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({ peerName: "aakash" });
-    expect(statSync(path).mode & 0o777).toBe(0o600);
-  });
-
-  it("does not write when the mutator throws", () => {
-    write('{"a":1}');
-    expect(() =>
-      updateConfig(() => {
-        throw new Error("boom");
-      }, path),
-    ).toThrow("boom");
-    expect(readFileSync(path, "utf8")).toBe('{"a":1}');
+    write('{"schemaVersion":3}');
+    expect(() => updateHost({ peerName: "user" }, path)).toThrow(/newer Honcho plugin/);
+    expect(readFileSync(path, "utf8")).toBe('{"schemaVersion":3}');
   });
 });
 
-describe("hostBlock / ensureHostBlock", () => {
+describe("hostBlock", () => {
   it("returns hosts.pi by reference when present", () => {
     const config: JsonObject = { hosts: { pi: { workspace: "w" } } };
     const block = hostBlock(config);
@@ -222,128 +199,5 @@ describe("hostBlock / ensureHostBlock", () => {
       hostBlock(config).x = 1;
       expect(JSON.stringify(config)).toBe(before);
     }
-  });
-
-  it("ensureHostBlock creates hosts and hosts.pi, keeping siblings", () => {
-    const config: JsonObject = { hosts: { claude_code: { enabled: true } } };
-    ensureHostBlock(config).enabled = false;
-    expect(config).toEqual({ hosts: { claude_code: { enabled: true }, pi: { enabled: false } } });
-    const empty: JsonObject = { hosts: "bad" };
-    ensureHostBlock(empty).a = 1;
-    expect(empty).toEqual({ hosts: { pi: { a: 1 } } });
-  });
-});
-
-describe("setPath / getPath", () => {
-  it("sets nested values, creating intermediate objects", () => {
-    const obj: JsonObject = { hosts: { claude_code: { x: 1 } } };
-    setPath(obj, ["hosts", "pi", "injection", "perTurn"], ["dialectic"]);
-    expect(obj).toEqual({
-      hosts: { claude_code: { x: 1 }, pi: { injection: { perTurn: ["dialectic"] } } },
-    });
-    expect(getPath(obj, ["hosts", "pi", "injection", "perTurn"])).toEqual(["dialectic"]);
-  });
-
-  it("replaces a non-object intermediate", () => {
-    const obj: JsonObject = { hosts: { pi: { endpoint: "https://x" } } };
-    setPath(obj, ["hosts", "pi", "endpoint", "baseUrl"], "https://y");
-    expect(obj).toEqual({ hosts: { pi: { endpoint: { baseUrl: "https://y" } } } });
-  });
-
-  it("deletes the leaf on undefined without creating missing parents", () => {
-    const obj: JsonObject = { hosts: { pi: { apiKey: "k", workspace: "w" } } };
-    setPath(obj, ["hosts", "pi", "apiKey"], undefined);
-    expect(obj).toEqual({ hosts: { pi: { workspace: "w" } } });
-    const empty: JsonObject = {};
-    setPath(empty, ["hosts", "pi", "injection", "perTurn"], undefined);
-    expect(empty).toEqual({});
-  });
-
-  it("stores null and false as values, not deletions", () => {
-    const obj: JsonObject = {};
-    setPath(obj, ["a"], null);
-    setPath(obj, ["b"], false);
-    expect(obj).toEqual({ a: null, b: false });
-  });
-
-  it("is a no-op for an empty path", () => {
-    const obj: JsonObject = { a: 1 };
-    setPath(obj, [], 2);
-    expect(obj).toEqual({ a: 1 });
-  });
-
-  it("getPath returns undefined through non-objects", () => {
-    const obj: JsonObject = { a: { b: "s" }, list: [{ c: 1 }] };
-    expect(getPath(obj, ["a", "b", "c"])).toBeUndefined();
-    expect(getPath(obj, ["list", "0", "c"])).toBeUndefined();
-    expect(getPath(obj, ["missing", "x"])).toBeUndefined();
-    expect(getPath(obj, [])).toBe(obj);
-  });
-});
-
-describe("withConfigLock", () => {
-  it("serializes concurrent callers and releases the lock", async () => {
-    let active = 0;
-    let maxActive = 0;
-    const order: string[] = [];
-    const task = (name: string) =>
-      withConfigLock(async () => {
-        active += 1;
-        maxActive = Math.max(maxActive, active);
-        order.push(`start ${name}`);
-        await new Promise((resolve) => setTimeout(resolve, 30));
-        order.push(`end ${name}`);
-        active -= 1;
-        return name;
-      }, path);
-    const results = await Promise.all([task("a"), task("b"), task("c")]);
-    expect(results).toEqual(["a", "b", "c"]);
-    expect(maxActive).toBe(1);
-    // Every start is immediately followed by its own end
-    for (let i = 0; i < order.length; i += 2) {
-      expect(order[i]?.replace("start", "end")).toBe(order[i + 1]);
-    }
-    expect(existsSync(lockDir())).toBe(false);
-  });
-
-  it("releases the lock when fn throws", async () => {
-    await expect(
-      withConfigLock(async () => {
-        throw new Error("inside");
-      }, path),
-    ).rejects.toThrow("inside");
-    expect(existsSync(lockDir())).toBe(false);
-    await expect(withConfigLock(async () => "again", path)).resolves.toBe("again");
-  });
-
-  it("waits for a lock held by another process", async () => {
-    mkdirSync(lockDir(), { recursive: true });
-    let ran = false;
-    const pending = withConfigLock(async () => {
-      ran = true;
-    }, path);
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    expect(ran).toBe(false);
-    rmSync(lockDir(), { recursive: true });
-    await pending;
-    expect(ran).toBe(true);
-  });
-
-  it("recovers a stale lock left by a crashed process", async () => {
-    mkdirSync(lockDir(), { recursive: true });
-    const old = new Date(Date.now() - 60_000);
-    utimesSync(lockDir(), old, old);
-    const started = Date.now();
-    await expect(withConfigLock(async () => "ok", path)).resolves.toBe("ok");
-    expect(Date.now() - started).toBeLessThan(1_000);
-    expect(existsSync(lockDir())).toBe(false);
-  });
-
-  it("puts the lock beside the config file", async () => {
-    let seen = false;
-    await withConfigLock(async () => {
-      seen = existsSync(lockDir());
-    }, path);
-    expect(seen).toBe(true);
   });
 });

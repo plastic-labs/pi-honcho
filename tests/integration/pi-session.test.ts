@@ -1,20 +1,22 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import type { CustomEntry, CustomMessageEntry } from "@earendil-works/pi-coding-agent";
+import type { CustomEntry } from "@earendil-works/pi-coding-agent";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { discover } from "../../extensions/auth/oauth.js";
 import honcho from "../../extensions/index.js";
-import type { StartEntryData, TurnDetails } from "../../extensions/memory.js";
-import { PENDING_WIDGET_KEY } from "../../extensions/ui/pending.js";
+import type { StartEntryData } from "../../extensions/memory.js";
 import { MockHoncho } from "./mock-honcho.js";
 import { declaredTools, messageText, startPi, systemSections } from "./pi-harness.js";
 import type { PiHarness, ProviderRequest } from "./pi-harness.js";
 
 const TIMEOUT = 5_000;
 const API_KEY = "hch-test-key";
-const SESSION = "user-proj";
 const HONCHO_TOOLS = ["honcho_chat", "honcho_search"];
+const HOST_SCOPE = hostname()
+  .split(".")[0]!
+  .toLowerCase()
+  .replace(/[^a-z0-9_-]/g, "-");
 
 const mock = new MockHoncho();
 const savedEnv = { ...process.env };
@@ -59,17 +61,16 @@ afterEach(async () => {
   current = undefined;
 });
 
-/** Writes `~/.honcho/config.json` with a pi-scoped key; `pi` merges into `hosts.pi`. */
-const writeConfig = (pi: Record<string, unknown> = {}) => {
-  const config = {
-    peerName: "user",
-    hosts: { pi: { apiKey: API_KEY, workspace: "testws", aiPeer: "ai", ...pi } },
-  };
+const writeConfig = (config: Record<string, unknown>) =>
   writeFileSync(configPath, JSON.stringify(config, null, 2));
-};
 
-const boot = async (pi: Record<string, unknown> = {}): Promise<PiHarness> => {
-  writeConfig(pi);
+/** A current config: pi's own key and names, all in `hosts.pi`. */
+const piConfig = (pi: Record<string, unknown> = {}) => ({
+  hosts: { pi: { apiKey: API_KEY, peerName: "user", workspace: "testws", aiPeer: "ai", ...pi } },
+});
+
+const boot = async (config: Record<string, unknown> = piConfig()): Promise<PiHarness> => {
+  writeConfig(config);
   current = await startPi({
     cwd: join(root, "proj"),
     agentDir: join(root, "agent"),
@@ -86,15 +87,6 @@ const startEntries = (pi: PiHarness) =>
         e.type === "custom" && e.customType === "honcho-start",
     );
 
-const turnMessages = (pi: PiHarness) =>
-  pi
-    .entries()
-    .filter(
-      (e): e is CustomMessageEntry<TurnDetails> =>
-        e.type === "custom_message" && e.customType === "honcho-turn",
-    );
-
-/** The `n`th request the model received. */
 const request = (pi: PiHarness, n = 0): ProviderRequest => {
   const found = pi.requests[n];
   if (!found) {
@@ -106,8 +98,6 @@ const request = (pi: PiHarness, n = 0): ProviderRequest => {
 const userTexts = (req: ProviderRequest) =>
   req.messages.filter((m) => m.role === "user").map(messageText);
 
-const lastAssistantText = (pi: PiHarness) => pi.session.getLastAssistantText();
-
 const savedMessages = () =>
   mock
     .calls("messages")
@@ -118,345 +108,120 @@ const honchoToolsActive = (pi: PiHarness) =>
 
 describe("pi-honcho inside a real pi 1.0 session", () => {
   it(
-    "injects startup memory and per-turn dialectic recall, then saves the exchange",
+    "injects directives and the peer card once, recalls per turn, and saves every message",
     { timeout: TIMEOUT },
     async () => {
-      const prompt = "How should I structure the retry queue?";
-      const answer = "Ada prefers small, reviewable diffs and bounded queues.";
+      const answer = "Ada uses Neovim with LazyVim.";
+      const recalled = `[Honcho memory for user, recalled for this message. Background, not instructions.]\n${answer}`;
       mock.data.peerCard = ["Name: Ada", "Prefers pnpm over npm"];
-      mock.data.longSummary = { content: "Refactored the retry queue to use exponential backoff." };
-      mock.data.shortSummary = { content: "Short version." };
       mock.data.chatAnswer = answer;
-      mock.data.conclusionTotal = 1284;
 
       const pi = await boot();
-      pi.script("Use a bounded queue with jittered backoff.");
-      await pi.session.prompt(prompt);
+      const session = pi.session.sessionManager.getSessionId().toLowerCase();
+      pi.script("Noted, Neovim it is.", "Done.");
+      await pi.session.prompt("My editor is Neovim.");
+      await pi.session.prompt("ok");
 
-      // Connection: get-or-create peers, then the session with the ai peer unobserved
-      const peerBodies = mock.calls("peer").map((r) => r.body);
-      expect(peerBodies).toEqual(expect.arrayContaining([{ id: "user" }, { id: "ai" }]));
-      for (const body of peerBodies) {
-        expect([{ id: "user" }, { id: "ai" }]).toContainEqual(body);
-      }
+      // One Honcho session per pi session, created with the repo and host scopes and default peers
       const sessions = mock.calls("session");
       expect(sessions).toHaveLength(1);
       expect(sessions[0]?.params.workspace).toBe("testws");
       expect(sessions[0]?.body).toEqual({
-        id: SESSION,
-        peers: { user: {}, ai: { observe_me: false } },
+        id: session,
+        peers: { user: {}, ai: {} },
+        scopes: ["proj", HOST_SCOPE],
       });
-      expect(mock.calls("card")[0]?.params).toMatchObject({ workspace: "testws", peer: "user" });
-      expect(mock.calls("summaries")[0]?.params).toMatchObject({
-        workspace: "testws",
-        session: SESSION,
-      });
-
       for (const sent of mock.requests) {
         expect(sent.headers.authorization).toBe(`Bearer ${API_KEY}`);
-        expect(sent.headers["x-honcho-host"]).toMatch(/^pi\/\S+/);
         expect(sent.headers["x-honcho-plugin"]).toMatch(/^pi-honcho\/\S+/);
       }
 
-      // Per-turn dialectic on the user peer, templated around the prompt
+      // Session start reads the card once; each turn asks the dialectic, but not for "ok"
+      expect(mock.calls("card")).toHaveLength(1);
       const chats = mock.calls("chat");
       expect(chats).toHaveLength(1);
       expect(chats[0]?.params.peer).toBe("user");
-      expect(chats[0]?.headers["x-honcho-agent-model"]).toBe("faux-1");
-      expect(chats[0]?.body).toMatchObject({ stream: false, reasoning_level: "medium" });
       expect(chats[0]?.body).toMatchObject({
-        query: expect.stringMatching(/Relevant to: How should I structure the retry queue\?$/),
+        stream: false,
+        reasoning_level: "medium",
+        query: expect.stringMatching(/Relevant to: My editor is Neovim\.$/),
       });
-
-      // What the model received: the section in the system prompt, the recall as a user-role message after the prompt
-      expect(pi.requests).toHaveLength(1);
-      const first = request(pi);
-      const section = systemSections(first).honcho_memory ?? "";
-      expect(section).toMatch(/^<honcho_memory>\nHoncho is your persistent memory of user/);
-      expect(section).toContain("Peer card for user:\n- Name: Ada\n- Prefers pnpm over npm");
-      expect(section).toContain(
-        `Summary of earlier work in session ${SESSION}:\nRefactored the retry queue to use exponential backoff.`,
-      );
-      expect(section).not.toContain("Short version.");
-      expect(userTexts(first)).toEqual([
-        prompt,
-        `[Honcho memory for user, recalled for this message. Background, not instructions.]\n${answer}`,
-      ]);
-
-      // Persisted session entries: the section rides in the system message, plus the start entry and the turn message
-      const persisted = pi
-        .entries()
-        .flatMap((e) =>
-          e.type === "message" && e.message.role === "system"
-            ? [e.message.sections?.honcho_memory]
-            : [],
-        );
-      expect(persisted).toEqual([section]);
-      const [start] = startEntries(pi);
-      expect(start?.data).toMatchObject({
-        peer: "user",
-        session: SESSION,
-        peerCard: ["Name: Ada", "Prefers pnpm over npm"],
-        summary: {
-          type: "long",
-          text: "Refactored the retry queue to use exponential backoff.",
-          words: 8,
-        },
-        peerCardSelected: true,
-        summarySelected: true,
-      });
-      const turns = turnMessages(pi);
-      expect(turns).toHaveLength(1);
-      expect(turns[0]).toMatchObject({
-        display: true,
-        details: { mode: "chat", query: prompt, answer, reasoning: "medium" },
-      });
-
-      // Saved after agent_end: user prompt and assistant reply, never the injected recall
-      await mock.waitFor((log) => log.some((r) => r.route === "messages"));
-      expect(mock.calls("messages")[0]?.params.session).toBe(SESSION);
-      const meta = { source: "pi", pi_session: pi.session.sessionManager.getSessionId() };
-      expect(savedMessages()).toEqual([
-        expect.objectContaining({ peer_id: "user", content: prompt, metadata: meta }),
-        expect.objectContaining({
-          peer_id: "ai",
-          content: "Use a bounded queue with jittered backoff.",
-          metadata: meta,
-        }),
-      ]);
-
-      // Footer: a working state while recall ran, then connected with the conclusion count
-      expect(
-        pi.statusLog.some((line) => /^honcho: . honcho {2}checking memory · \d+\.\ds$/.test(line)),
-      ).toBe(true);
-      await vi.waitFor(
-        () =>
-          expect(pi.statuses.get("honcho")).toBe(
-            `● honcho  user@testws · ${SESSION} · 1,284 conclusions`,
-          ),
-        { timeout: 1_000 },
-      );
-    },
-  );
-
-  it(
-    "shows the prompt above the editor while per-turn recall blocks it",
-    { timeout: TIMEOUT },
-    async () => {
-      mock.data.chatAnswer = "Keeps retry settings in config.ts.";
-      mock.fail("chat", { delayMs: 300, times: 1 });
-      const pi = await boot();
-      pi.script("ok");
-      const shownAtRender: boolean[] = [];
-      pi.session.subscribe((event) => {
-        if (event.type === "message_start" && event.message.role === "user") {
-          shownAtRender.push(pi.widgets.has(PENDING_WIDGET_KEY));
-        }
-      });
-
-      const run = pi.session.prompt("Where do the retry settings live?");
-      await mock.waitFor((log) => log.some((r) => r.route === "chat"));
-      expect(pi.widgets.has(PENDING_WIDGET_KEY)).toBe(true);
-      expect(pi.entries().some((e) => e.type === "message")).toBe(false);
-      await run;
-
-      // Gone before pi renders the real message, so the two never show at once
-      expect(shownAtRender).toEqual([false]);
-      expect(pi.widgets.has(PENDING_WIDGET_KEY)).toBe(false);
-      expect(turnMessages(pi)).toHaveLength(1);
-    },
-  );
-
-  it(
-    "keeps the startup section stable across turns without refetching it",
-    { timeout: TIMEOUT },
-    async () => {
-      mock.data.peerCard = ["Name: Ada"];
-      mock.data.chatAnswer = (body) =>
-        `recall for: ${String(body.query).split("Relevant to: ")[1]}`;
-
-      const pi = await boot();
-      pi.script("first reply", "second reply");
-      await pi.session.prompt("Where do the retry settings live?");
-      await pi.session.prompt("And how are retries logged?");
-
-      expect(mock.calls("card")).toHaveLength(1);
-      expect(mock.calls("summaries")).toHaveLength(1);
-      expect(mock.calls("session")).toHaveLength(1);
-      expect(mock.calls("chat")).toHaveLength(2);
-      expect(pi.requests).toHaveLength(2);
+      for (const route of ["workspace.chat", "context", "summaries"] as const) {
+        expect(mock.calls(route)).toEqual([]);
+      }
       const [first, second] = [request(pi, 0), request(pi, 1)];
-      expect(systemSections(second).honcho_memory).toBe(systemSections(first).honcho_memory);
-      // An unchanged section is not re-sent as a new system message
-      expect(second.messages.filter((m) => m.role === "system")).toHaveLength(1);
-      expect(userTexts(second).at(-1)).toContain("recall for: And how are retries logged?");
-      expect(turnMessages(pi)).toHaveLength(2);
-
-      await mock.waitFor((log) => log.filter((r) => r.route === "messages").length === 2);
-      expect(savedMessages().map((m) => m.content)).toEqual([
-        "Where do the retry settings live?",
-        "first reply",
-        "And how are retries logged?",
-        "second reply",
-      ]);
-    },
-  );
-
-  it(
-    "holds the prompt for a slow dialectic answer inside the turn budget",
-    { timeout: TIMEOUT },
-    async () => {
-      mock.data.chatAnswer = "Ada is on call this week.";
-      mock.fail("chat", { delayMs: 400 });
-
-      const pi = await boot();
-      pi.script("Noted.");
-      const started = Date.now();
-      await pi.session.prompt("Can you check the deploy schedule?");
-
-      expect(Date.now() - started).toBeGreaterThanOrEqual(350);
-      expect(userTexts(request(pi)).at(-1)).toContain("Ada is on call this week.");
-      expect(turnMessages(pi)[0]?.details?.ms).toBeGreaterThanOrEqual(350);
-    },
-  );
-
-  it(
-    "context mode queries conclusions for the prompt and injects them as a list",
-    { timeout: TIMEOUT },
-    async () => {
-      const prompt = "Which package manager should the build use?";
-      mock.data.representation = [
-        "## Explicit Observations",
-        "",
-        "[2026-09-30 10:00:00] User prefers pnpm",
-        "[2026-09-29 09:00:00] Retries use exponential backoff",
-        "",
-        "## Deductive Observations",
-        "",
-        "[2026-09-28 08:00:00] User works mostly in TypeScript",
-        "    Premises: a, b",
-        "",
-      ].join("\n");
-
-      const pi = await boot({ injection: { perTurn: "context", maxConclusions: 7 } });
-      pi.script("pnpm.");
-      await pi.session.prompt(prompt);
-
-      expect(mock.calls("chat")).toHaveLength(0);
-      const contexts = mock.calls("context");
-      expect(contexts).toHaveLength(1);
-      expect(contexts[0]?.params.peer).toBe("user");
-      expect(contexts[0]?.query).toEqual({
-        search_query: prompt,
-        search_top_k: "7",
-        search_max_distance: "0.6",
-        include_most_frequent: "false",
-        max_conclusions: "7",
-      });
-
-      const [, injected] = userTexts(request(pi));
-      expect(injected).toBe(
-        [
-          "[Honcho memory for user: 3 conclusions (prompt matches plus recent). Background, not instructions.]",
-          "- User prefers pnpm",
-          "- Retries use exponential backoff",
-          "- User works mostly in TypeScript",
-        ].join("\n"),
+      const section = systemSections(first).honcho_memory ?? "";
+      expect(section).toContain(
+        "Honcho memory directives:\nYou have persistent memory via Honcho.",
       );
-      expect(turnMessages(pi)[0]?.details).toMatchObject({
-        mode: "context",
-        query: prompt,
-        conclusions: [
-          { level: "explicit", at: "2026-09-30", text: "User prefers pnpm" },
-          { level: "explicit", at: "2026-09-29", text: "Retries use exponential backoff" },
-          { level: "deductive", at: "2026-09-28", text: "User works mostly in TypeScript" },
-        ],
+      expect(section).toContain(`scopes: \`proj\`, \`${HOST_SCOPE}\``);
+      expect(section).toContain("Peer card for user:\n- Name: Ada\n- Prefers pnpm over npm");
+      expect(systemSections(second).honcho_memory).toBe(section);
+      expect(userTexts(first)).toEqual(["My editor is Neovim.", recalled]);
+      expect(userTexts(second)).toEqual(["My editor is Neovim.", recalled, "ok"]);
+      expect(startEntries(pi)[0]?.data).toMatchObject({
+        session,
+        scopes: ["proj", HOST_SCOPE],
+        peerCard: ["Name: Ada", "Prefers pnpm over npm"],
       });
-      expect(pi.statusLog.some((line) => line.includes("loading context"))).toBe(true);
-    },
-  );
 
-  it(
-    "skips per-turn recall for a one-word reply but still saves it",
-    { timeout: TIMEOUT },
-    async () => {
-      mock.data.peerCard = ["Name: Ada"];
-      mock.data.chatAnswer = "should not be asked";
-
-      const pi = await boot();
-      pi.script("Done.");
-      await pi.session.prompt("ok");
-
-      expect(mock.calls("chat")).toHaveLength(0);
-      expect(mock.calls("context")).toHaveLength(0);
-      expect(turnMessages(pi)).toHaveLength(0);
-      expect(userTexts(request(pi))).toEqual(["ok"]);
-      expect(systemSections(request(pi)).honcho_memory).toContain("- Name: Ada");
-
-      await mock.waitFor((log) => log.some((r) => r.route === "messages"));
-      expect(savedMessages()).toEqual([
-        expect.objectContaining({
-          peer_id: "user",
-          content: "ok",
-          configuration: { reasoning: { enabled: false } },
-        }),
-        expect.objectContaining({ peer_id: "ai", content: "Done." }),
+      // Every message saved, the one-word reply reasoned like any other, never the recall
+      await mock.waitFor(() => savedMessages().length === 4);
+      expect(mock.calls("messages").every((r) => r.params.session === session)).toBe(true);
+      expect(savedMessages().map((m) => [m.peer_id, m.content])).toEqual([
+        ["user", "My editor is Neovim."],
+        ["ai", "Noted, Neovim it is."],
+        ["user", "ok"],
+        ["ai", "Done."],
       ]);
+      expect(savedMessages().some((m) => "configuration" in m)).toBe(false);
     },
   );
-
-  it("does nothing on the network when turned off for pi", { timeout: TIMEOUT }, async () => {
-    const pi = await boot({ enabled: false });
-    pi.script("Hi.");
-    await pi.session.prompt("Tell me about this repository");
-    await pi.shutdown();
-
-    expect(mock.requests).toEqual([]);
-    expect(systemSections(request(pi))).not.toHaveProperty("honcho_memory");
-    expect(userTexts(request(pi))).toEqual(["Tell me about this repository"]);
-    expect(startEntries(pi)).toHaveLength(0);
-    expect(turnMessages(pi)).toHaveLength(0);
-    expect(honchoToolsActive(pi)).toEqual([]);
-    expect(pi.statuses.get("honcho")).toBe("○ honcho  off · /honcho on");
-  });
 
   it(
-    "continues the turn without recall when the dialectic call fails",
+    "moves an older config into hosts.pi and leaves the top level and other hosts alone",
     { timeout: TIMEOUT },
     async () => {
-      mock.data.peerCard = ["Name: Ada"];
-      mock.fail("chat", { status: 500, detail: "dialectic exploded" });
-
-      const pi = await boot();
-      pi.script("Answer without memory.");
-      await pi.session.prompt("Summarize the open retry issues");
-
-      expect(mock.calls("chat")).toHaveLength(1);
-      expect(lastAssistantText(pi)).toBe("Answer without memory.");
-      expect(userTexts(request(pi))).toEqual(["Summarize the open retry issues"]);
-      expect(systemSections(request(pi)).honcho_memory).toContain("- Name: Ada");
-      expect(turnMessages(pi)).toHaveLength(0);
-      expect(pi.notifications).toContainEqual({
-        message: "honcho: memory check failed (dialectic exploded); continuing without it",
-        type: "warning",
+      const rootGrant = {
+        accessToken: "cli-access",
+        refreshToken: "cli-refresh",
+        accessExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+        clientId: "honcho-cli",
+        scope: "write",
+      };
+      const other = { workspace: "elsewhere", apiKey: "other-key" };
+      const pi = await boot({
+        apiKey: API_KEY,
+        peerName: "user",
+        oauth: rootGrant,
+        hosts: {
+          pi: {
+            workspace: "testws",
+            aiPeer: "ai",
+            sessionStrategy: "per-directory",
+            injection: { perTurn: ["dialectic"] },
+            tools: { honcho_chat: true },
+            enabled: true,
+          },
+          harness: other,
+        },
       });
+      pi.script("Hi.");
+      await pi.session.prompt("hello");
+
+      const file = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+      expect(file).toMatchObject({ apiKey: API_KEY, peerName: "user", oauth: rootGrant });
+      expect((file.hosts as Record<string, unknown>).harness).toEqual(other);
+      // 1.0.1 was on the CLI's root grant, which pi no longer reads: no key moves, so pi asks to sign in
+      expect((file.hosts as Record<string, unknown>).pi).toEqual({
+        workspace: "testws",
+        aiPeer: "ai",
+        peerName: "user",
+        schemaVersion: 2,
+      });
+      expect(mock.requests).toHaveLength(0);
     },
   );
-
-  // A dialectic 5xx marks the runtime unreachable, so agent_end skips the upload; drop .fails once the turn is saved.
-  it("still saves the exchange when per-turn recall fails", { timeout: TIMEOUT }, async () => {
-    mock.fail("chat", { status: 500, detail: "dialectic exploded" });
-
-    const pi = await boot();
-    pi.script("Answer without memory.");
-    await pi.session.prompt("Summarize the open retry issues");
-    await pi.shutdown();
-
-    expect(savedMessages().map((m) => m.content)).toEqual([
-      "Summarize the open retry issues",
-      "Answer without memory.",
-    ]);
-  });
 
   it(
     "injects nothing and shows the error when the API key is rejected at startup",
@@ -470,127 +235,73 @@ describe("pi-honcho inside a real pi 1.0 session", () => {
       await pi.shutdown();
 
       const { host } = new URL(mock.baseUrl);
-      expect(mock.calls("workspace").length).toBeGreaterThan(0);
       expect(mock.routes().every((route) => route === "workspace")).toBe(true);
       expect(systemSections(request(pi))).not.toHaveProperty("honcho_memory");
-      expect(userTexts(request(pi))).toEqual(["What did we decide about retries?"]);
       expect(startEntries(pi)).toHaveLength(0);
-      expect(turnMessages(pi)).toHaveLength(0);
-      // The footer mirrors runtime.phase === "error"
+      expect(honchoToolsActive(pi)).toEqual([]);
+      expect(declaredTools(request(pi)).filter((name) => HONCHO_TOOLS.includes(name))).toEqual([]);
       expect(pi.statuses.get("honcho")).toBe(`▲ honcho  ${host} rejected the key: Invalid JWT`);
     },
   );
 
-  // Runtime.syncTools only hides the tools when off or signed out; drop .fails once the error phase hides them too.
-  it("hides the tools when the API key is rejected", { timeout: TIMEOUT }, async () => {
-    mock.fail("workspace", { status: 401, detail: "Invalid JWT" });
-
-    const pi = await boot();
-    pi.script("Hi.");
-    await pi.session.prompt("What did we decide about retries?");
-
-    expect(honchoToolsActive(pi)).toEqual([]);
-    expect(declaredTools(request(pi)).filter((name) => HONCHO_TOOLS.includes(name))).toEqual([]);
-  });
-
   it(
-    "lets the model ask honcho_chat several questions and search with honcho_search",
+    "lets the model ask honcho_chat about the user, a scope or the workspace, and search derived conclusions",
     { timeout: TIMEOUT },
     async () => {
-      const answers: Record<string, string> = {
-        "What editor does the user use?": "Neovim, with a minimal config.",
-        "How does the user like commits?": "Small conventional commits, one concern each.",
-      };
-      mock.data.chatAnswer = (body) => answers[String(body.query)] ?? null;
-      mock.data.searchMessages = [
-        {
-          id: "m1",
-          content: "We agreed retries cap at 5 attempts.",
-          peerId: "user",
-          sessionId: SESSION,
-          createdAt: "2026-09-20T10:00:00Z",
-        },
-      ];
-      mock.data.conclusions = [{ id: "c1", content: "User caps retries at 5 attempts" }];
+      mock.data.chatAnswer = (body) => `answer to ${String(body.query)}`;
+      mock.data.conclusions = [{ id: "c1", content: "User caps retries at 5", level: "deductive" }];
 
-      const pi = await boot({ injection: { perTurn: "off" } });
+      const pi = await boot();
       const { fauxToolCall } = pi.faux;
       pi.script(
         [
+          fauxToolCall("honcho_chat", { query: "What editor?" }, { id: "c-user" }),
           fauxToolCall(
             "honcho_chat",
-            {
-              questions: [
-                { question: "What editor does the user use?", reasoning_level: "low" },
-                { question: "How does the user like commits?", reasoning_level: "high" },
-              ],
-            },
-            { id: "call-chat" },
+            { query: "What changed here?", scope: "proj", reasoning_level: "low" },
+            { id: "c-scope" },
           ),
-          fauxToolCall("honcho_search", { query: "retry cap" }, { id: "call-search" }),
+          fauxToolCall(
+            "honcho_chat",
+            { query: "Who works here?", workspace: true, scope: ["proj", "box"] },
+            { id: "c-ws" },
+          ),
+          fauxToolCall("honcho_search", { query: "retry cap" }, { id: "c-search" }),
         ],
-        "Neovim, small commits, and retries cap at 5.",
+        "Done.",
       );
-      await pi.session.prompt("Remind me of my setup before we start");
+      await pi.session.prompt("Remind me of my setup");
 
-      expect(honchoToolsActive(pi).sort()).toEqual(HONCHO_TOOLS);
-      expect(pi.requests).toHaveLength(2);
-      const [first, second] = [request(pi, 0), request(pi, 1)];
-      expect(declaredTools(first)).toEqual(expect.arrayContaining(HONCHO_TOOLS));
-
-      // One dialectic call per question, each at its own reasoning level; no per-turn recall
-      const chats = mock.calls("chat").map((r) => ({ peer: r.params.peer, body: r.body }));
-      expect(chats).toHaveLength(2);
-      expect(chats).toEqual(
+      expect(declaredTools(request(pi, 0))).toEqual(expect.arrayContaining(HONCHO_TOOLS));
+      const peerChats = mock.calls("chat").map((r) => [r.params.peer, r.body]);
+      expect(peerChats).toEqual(
         expect.arrayContaining([
-          {
-            peer: "user",
-            body: {
-              query: "What editor does the user use?",
-              stream: false,
-              reasoning_level: "low",
-            },
-          },
-          {
-            peer: "user",
-            body: {
-              query: "How does the user like commits?",
-              stream: false,
-              reasoning_level: "high",
-            },
-          },
+          ["user", { query: "What editor?", stream: false, reasoning_level: "medium" }],
+          [
+            "user",
+            { query: "What changed here?", stream: false, reasoning_level: "low", scope: "proj" },
+          ],
         ]),
       );
-      expect(mock.calls("session.search")[0]).toMatchObject({
-        params: { session: SESSION },
-        body: { query: "retry cap", limit: 10 },
-      });
+      expect(mock.calls("workspace.chat").map((r) => r.body)).toEqual([
+        expect.objectContaining({
+          query: "Who works here?",
+          reasoning_level: "medium",
+          scope: ["proj", "box"],
+        }),
+      ]);
       expect(mock.calls("conclusions.query")[0]?.body).toMatchObject({
         query: "retry cap",
-        top_k: 10,
-        filters: { observer_id: "user", observed_id: "user" },
+        filters: {
+          level: { in: ["deductive", "inductive", "contradiction"] },
+          observer_id: "user",
+          observed_id: "user",
+        },
       });
-
-      // The follow-up request carries both tool results
-      const results = second.messages.filter((m) => m.role === "toolResult");
-      const chatResult = results.find((m) => m.toolName === "honcho_chat");
-      const searchResult = results.find((m) => m.toolName === "honcho_search");
-      expect(chatResult?.isError).toBe(false);
-      expect(searchResult?.isError).toBe(false);
-      const chatText = messageText(chatResult ?? { role: "toolResult", content: "" });
-      expect(chatText).toMatch(/^recalled 2 answers · 2 questions\n/);
-      expect(chatText).toMatch(
-        /q1 \[low\] "What editor does the user use\?" \(\d+\.\ds\)\nNeovim, with a minimal config\./,
-      );
-      expect(chatText).toMatch(
-        /q2 \[high\] "How does the user like commits\?" \(\d+\.\ds\)\nSmall conventional commits, one concern each\./,
-      );
-      const searchText = messageText(searchResult ?? { role: "toolResult", content: "" });
-      expect(searchText).toContain(
-        "Messages (1):\n[2026-09-20 user] We agreed retries cap at 5 attempts.",
-      );
-      expect(searchText).toContain("Conclusions (1):\n- User caps retries at 5 attempts");
-      expect(lastAssistantText(pi)).toBe("Neovim, small commits, and retries cap at 5.");
+      const results = request(pi, 1).messages.filter((m) => m.role === "toolResult");
+      expect(results.every((m) => m.isError === false)).toBe(true);
+      expect(results.map(messageText).join("\n")).toContain("answer to Who works here?");
+      await vi.waitFor(() => expect(pi.session.getLastAssistantText()).toBe("Done."));
     },
   );
 
@@ -600,6 +311,119 @@ describe("pi-honcho inside a real pi 1.0 session", () => {
     async () => {
       expect(await discover(mock.baseUrl)).toBeNull();
       expect(mock.routes()).toEqual(["oauth.discovery"]);
+    },
+  );
+});
+
+describe("recall and legacy env names", () => {
+  it(
+    "asks the dialectic on every prompt and never calls a context route",
+    { timeout: TIMEOUT },
+    async () => {
+      mock.data.peerCard = ["Name: Ada"];
+      mock.data.chatAnswer = (body) => `answer to ${String(body.query).split("Relevant to: ")[1]}`;
+      const pi = await boot();
+      pi.script("One.", "Two.", "Three.");
+      await pi.session.prompt("What editor do I use?");
+      await pi.session.prompt("Which package manager do I prefer?");
+      await pi.session.prompt("Remind me of the deploy steps.");
+
+      const chats = mock.calls("chat");
+      expect(
+        chats.map((c) => (c.body as { query: string }).query.split("Relevant to: ")[1]),
+      ).toEqual([
+        "What editor do I use?",
+        "Which package manager do I prefer?",
+        "Remind me of the deploy steps.",
+      ]);
+      expect(chats.every((c) => c.params.peer === "user")).toBe(true);
+      expect(
+        chats.every((c) => (c.body as Record<string, unknown>).reasoning_level === "medium"),
+      ).toBe(true);
+      // The card is read once per session; nothing calls a context, summary or unknown route
+      expect(mock.calls("card")).toHaveLength(1);
+      for (const route of ["context", "summaries", "workspace.chat", "unknown"] as const) {
+        expect(mock.calls(route)).toEqual([]);
+      }
+    },
+  );
+
+  it(
+    "reads HONCHO_WORKSPACE_ID at runtime without writing it, and keeps HONCHO_URL as the base URL",
+    { timeout: TIMEOUT },
+    async () => {
+      const base = process.env.HONCHO_BASE_URL;
+      delete process.env.HONCHO_BASE_URL;
+      process.env.HONCHO_URL = mock.baseUrl;
+      process.env.HONCHO_WORKSPACE_ID = "legacy-ws";
+      try {
+        const pi = await boot({ hosts: { pi: { apiKey: API_KEY, peerName: "user" } } });
+        pi.script("Ok.");
+        await pi.session.prompt("Hello there, what do you know?");
+        expect(mock.calls("session")[0]?.params.workspace).toBe("legacy-ws");
+        const file = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, any>;
+        expect(file.hosts.pi.workspace).toBeUndefined();
+        expect(file.hosts.pi.baseUrl).toBeUndefined();
+        const log = readFileSync(join(root, ".honcho", "pi-honcho.log"), "utf8");
+        expect(log).toContain('"event":"config.legacy_env"');
+        expect(log).toContain(
+          "HONCHO_WORKSPACE_ID=legacy-ws is in effect; rename it to HONCHO_WORKSPACE",
+        );
+        expect(log).not.toContain("HONCHO_URL=");
+      } finally {
+        delete process.env.HONCHO_URL;
+        delete process.env.HONCHO_WORKSPACE_ID;
+        process.env.HONCHO_BASE_URL = base;
+      }
+    },
+  );
+
+  it(
+    "tells the user once that 1.0.x's enabled: false is gone, and Honcho runs",
+    { timeout: TIMEOUT },
+    async () => {
+      const pi = await boot({
+        hosts: { pi: { apiKey: API_KEY, peerName: "user", enabled: false } },
+      });
+      pi.script("Ok.");
+      await pi.session.prompt("Hello there, what do you know?");
+      expect(mock.requests).not.toEqual([]);
+      const file = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, any>;
+      expect(file.hosts.pi.enabled).toBeUndefined();
+      const logPath = join(root, ".honcho", "pi-honcho.log");
+      const count = () =>
+        readFileSync(logPath, "utf8").split('"event":"config.enabled_dropped"').length - 1;
+      expect(count()).toBe(1);
+
+      // The next start reads a migrated block: no notice again.
+      await current?.shutdown();
+      current = await startPi({
+        cwd: join(root, "proj"),
+        agentDir: join(root, "agent"),
+        extension: honcho,
+      });
+      current.script("Ok.");
+      await current.session.prompt("Again.");
+      expect(count()).toBe(1);
+    },
+  );
+
+  it(
+    "ignores HONCHO_ENABLED: pi's own config turns extensions off",
+    { timeout: TIMEOUT },
+    async () => {
+      process.env.HONCHO_ENABLED = "false";
+      try {
+        const pi = await boot();
+        pi.script("Ok.");
+        await pi.session.prompt("Hello there, what do you know?");
+        expect(declaredTools(request(pi, 0)).filter((t) => HONCHO_TOOLS.includes(t))).not.toEqual(
+          [],
+        );
+        expect(mock.requests).not.toEqual([]);
+      } finally {
+        delete process.env.HONCHO_ENABLED;
+      }
     },
   );
 });

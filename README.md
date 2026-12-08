@@ -6,12 +6,13 @@ Persistent memory for [pi](https://pi.dev) using [Honcho](https://honcho.dev). R
 
 Honcho learns from your pi conversations and brings that context back:
 
-- **Session start**: your peer card and the session summary are added to the system prompt. A collapsible `◆ honcho` entry shows what was loaded.
-- **Each turn**: before pi answers, Honcho is asked about your message (`chat`, the default) or returns the most relevant conclusions (`context`). The answer is added under your message, also as a collapsible `◆ honcho` entry.
-- **Saving**: your messages and pi's replies are saved to Honcho after every run.
-- **Tools**: `honcho_chat` asks Honcho 1-5 questions in parallel, each with its own reasoning level. `honcho_search` searches past messages and saved conclusions.
+- **Sessions**: each pi session is one Honcho session, named by pi's session id. A new session joins two scopes: its git repository (linked worktrees share the repo's) and this machine's short hostname.
+- **Session start**: memory directives and your peer card are added to the system prompt. A collapsible `◆ honcho` entry shows what was loaded.
+- **Each turn**: Honcho is asked about your prompt (medium reasoning) and its answer is added after it as a collapsible `◆ honcho` entry. One-word replies, slash commands and runs other extensions start are skipped. The check waits at most 30 seconds, then the turn continues without it.
+- **Saving**: every message you type and every reply pi gives is saved after each run, long ones in parts. Slash commands (skills, prompt templates) and runs other extensions start are not saved.
+- **Tools**: the model calls `honcho_chat` when it needs to recall something: about you by default, limited to a `scope`, or across the whole `workspace`, with a `reasoning_level`. `honcho_search` searches past messages and the conclusions Honcho derived.
 
-The footer shows the connection state: `● honcho  aakash@pi · aakash-demo · 1,284 conclusions`.
+The footer shows the connection state: `● honcho  user@pi · 019a2b3c-… · 1,284 conclusions`.
 
 ## Install
 
@@ -33,74 +34,49 @@ Run `/honcho login` inside pi and pick a method:
 - **Device code**: for SSH and headless machines. Enter the code on any device.
 - **API key**: paste a key from your Honcho dashboard. It is checked before it is saved.
 
-Browser and device sign-in are offered when the endpoint serves OAuth metadata (Honcho's managed service does). Self-hosted Honcho uses API keys.
+Browser and device sign-in are for Honcho's managed service; self-hosted Honcho uses API keys. The first sign-in asks for your name in Honcho, offering the one your other Honcho tools use.
 
-Credentials live in `~/.honcho/config.json`, shared with other Honcho tools:
-
-| Login             | Saved as          | Shared with    |
-| ----------------- | ----------------- | -------------- |
-| Browser or device | root `oauth`      | the honcho CLI |
-| API key           | `hosts.pi.apiKey` | pi only        |
-
-`HONCHO_API_KEY` in your environment takes precedence over any saved login. When nothing pi-specific is saved, pi uses a root `apiKey` written by another tool.
+pi keeps its own sign-in in `hosts.pi` in `~/.honcho/config.json` (`oauth` or `apiKey`) and never uses another tool's. `HONCHO_API_KEY` in your environment takes precedence over it.
 
 ## Commands
 
-| Command                                | What it does                                                                                                                       |
-| -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `/honcho`                              | Status: connection, account, workspace, peers, session, memory counts, queue, injection settings                                   |
-| `/honcho login [browser\|device\|key]` | Sign in                                                                                                                            |
-| `/honcho logout`                       | Sign out. Revoking the shared OAuth sign-in asks first because it also signs out the honcho CLI. A root `apiKey` is never removed. |
-| `/honcho config`                       | Settings. Every change is saved immediately.                                                                                       |
-| `/honcho on`, `/honcho off`            | Turn Honcho on or off for pi. While off, nothing is injected or saved.                                                             |
+| Command                                | What it does                                                                                     |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `/honcho`                              | Status: connection, account, workspace, peers, session, memory counts, queue, injection settings |
+| `/honcho login [browser\|device\|key]` | Sign in                                                                                          |
+| `/honcho logout`                       | Sign out: revokes pi's OAuth sign-in or removes its API key.                                     |
+| `/honcho config`                       | Settings. Every change is saved immediately.                                                     |
 
 Press `ctrl+o` to expand or collapse the `◆ honcho` entries and tool results.
 
 ## Configuration
 
-`/honcho config` edits `~/.honcho/config.json`. Settings marked "shared" apply to every Honcho harness; "pi only" settings live under `hosts.pi`.
+`/honcho config` edits pi's block, `hosts.pi`, in `~/.honcho/config.json`. pi reads nothing else in the file.
 
-| Setting                   | Key                                                          | Scope   | Default                       |
-| ------------------------- | ------------------------------------------------------------ | ------- | ----------------------------- |
-| Honcho on/off             | `hosts.pi.enabled`                                           | pi only | `true`                        |
-| Endpoint                  | `environmentUrl`, `endpoint.baseUrl`                         | shared  | `https://api.honcho.dev`      |
-| Workspace                 | `hosts.pi.workspace`                                         | pi only | `pi`                          |
-| Your peer                 | `peerName`                                                   | shared  | `$USER`                       |
-| Agent peer                | `hosts.pi.aiPeer`                                            | pi only | `pi`                          |
-| Session mapping           | `hosts.pi.sessionStrategy`                                   | pi only | `per-directory`               |
-| Session start             | `hosts.pi.injection.sessionStart`                            | pi only | `["summary", "peerCard"]`     |
-| Each turn                 | `hosts.pi.injection.perTurn`                                 | pi only | `["dialectic"]` (chat)        |
-| Reasoning (chat)          | `hosts.pi.injection.dialecticReasoning`                      | pi only | `medium`                      |
-| Chat prompt               | `hosts.pi.injection.dialecticTemplate`                       | pi only | built-in template             |
-| Max conclusions (context) | `hosts.pi.injection.maxConclusions`                          | pi only | `15`                          |
-| Show in chat              | `hosts.pi.injection.showInChat`                              | pi only | `["sessionStart", "perTurn"]` |
-| Tools                     | `hosts.pi.tools.honcho_chat`, `hosts.pi.tools.honcho_search` | pi only | `true`                        |
-| Save messages             | `hosts.pi.saveMessages`                                      | pi only | `true`                        |
+| Setting    | Key                                   | Default                                |
+| ---------- | ------------------------------------- | -------------------------------------- |
+| Sign-in    | `hosts.pi.oauth` or `hosts.pi.apiKey` | none                                   |
+| Your peer  | `hosts.pi.peerName`                   | `$USER`                                |
+| Workspace  | `hosts.pi.workspace`                  | `pi`                                   |
+| Agent peer | `hosts.pi.aiPeer`                     | `pi`                                   |
+| Endpoint   | `hosts.pi.baseUrl`                    | Honcho cloud; set only for self-hosted |
 
-`perTurn` uses the Claude Code plugin's names: `["dialectic"]` is chat, `["userContext"]` is context, `[]` is off.
-
-Session mapping:
-
-- `per-directory`: one session per directory, named `<peer>-<folder>` like the Claude Code plugin, so a repo maps to the same session name in both. Linked git worktrees share the main checkout's session. The root `sessions` map (`{"/abs/path": "name"}`) overrides the name.
-- `git-branch`: one session per branch, `<peer>-<folder>-<branch>`.
-- `chat-instance`: one session per pi session.
-
-The per-turn memory check waits at most 30 seconds, then the turn continues without it.
+On startup pi moves settings an older version kept at the top level (`apiKey`, `peerName`, the endpoint) into `hosts.pi` and drops keys it no longer reads. It leaves the top level and other tools' blocks alone; `honcho doctor` cleans those up once every tool has moved. Activity is logged to `~/.honcho/pi-honcho.log`, capped at 256 KB.
 
 ### Environment variables
 
 Environment variables win over the config file. `/honcho config` names the variable when one is shadowing a saved value.
 
-| Variable                                           | Overrides            |
-| -------------------------------------------------- | -------------------- |
-| `HONCHO_API_KEY`                                   | the saved login      |
-| `HONCHO_BASE_URL`, `HONCHO_URL`, `HONCHO_ENDPOINT` | endpoint             |
-| `HONCHO_WORKSPACE`, `HONCHO_WORKSPACE_ID`          | workspace            |
-| `HONCHO_PEER_NAME`                                 | your peer            |
-| `HONCHO_AI_PEER`                                   | agent peer           |
-| `HONCHO_SESSION_STRATEGY`                          | session mapping      |
-| `HONCHO_ENABLED=false`                             | turns Honcho off     |
-| `HONCHO_CONFIG_PATH`                               | config file location |
+| Variable             | Overrides                                                  |
+| -------------------- | ---------------------------------------------------------- |
+| `HONCHO_API_KEY`     | the saved sign-in                                          |
+| `HONCHO_BASE_URL`    | endpoint (`HONCHO_URL`, the Honcho SDK's name, also works) |
+| `HONCHO_WORKSPACE`   | workspace                                                  |
+| `HONCHO_PEER_NAME`   | your peer                                                  |
+| `HONCHO_AI_PEER`     | agent peer                                                 |
+| `HONCHO_CONFIG_PATH` | config file location                                       |
+
+pi-honcho 1.0's `HONCHO_WORKSPACE_ID` and `HONCHO_ENDPOINT` still work, after `HONCHO_WORKSPACE` and `HONCHO_BASE_URL` / `HONCHO_URL`; they're read at each start and never written to the config file, and the status panel shows when one is in effect. To turn pi-honcho off, use `pi config` (`pi config --local` for one project); `enabled` and `HONCHO_ENABLED` are no longer read.
 
 ## Trying a local checkout
 

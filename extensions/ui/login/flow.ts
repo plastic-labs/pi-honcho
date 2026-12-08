@@ -1,15 +1,17 @@
 import { copyToClipboard } from "@earendil-works/pi-coding-agent";
+import { isCloud, pollForToken, requestDeviceCode } from "@honcho-ai/harness-plugin-core";
+import type { OAuthTokens } from "@honcho-ai/harness-plugin-core";
 import { AuthenticationError, PermissionDeniedError } from "@honcho-ai/sdk";
 import {
-  OAuthError,
+  SOURCE,
   chooseClient,
   discover,
   openBrowser,
-  pollDeviceToken,
-  requestDeviceCode,
+  sleep,
   startBrowserLogin,
+  toTokens,
 } from "../../auth/oauth.js";
-import type { AuthServer, TokenResponse } from "../../auth/oauth.js";
+import type { AuthServer } from "../../auth/oauth.js";
 import { abortable, classify, errorMessage, probe } from "../../honcho.js";
 import { METHOD_OPTIONS, TITLES } from "./screens.js";
 import type { LoginMethod, MethodOption } from "./screens.js";
@@ -24,7 +26,7 @@ export interface LoginDeps {
   chooseClient: typeof chooseClient;
   startBrowserLogin: typeof startBrowserLogin;
   requestDeviceCode: typeof requestDeviceCode;
-  pollDeviceToken: typeof pollDeviceToken;
+  pollForToken: typeof pollForToken;
   openBrowser: (url: string) => void;
   copy: (text: string) => Promise<void>;
   probe: (opts: { token: string; baseUrl: string; workspace: string }) => Promise<number>;
@@ -37,7 +39,7 @@ export const defaultLoginDeps = (): LoginDeps => ({
   chooseClient,
   startBrowserLogin,
   requestDeviceCode,
-  pollDeviceToken,
+  pollForToken,
   openBrowser,
   copy: copyToClipboard,
   probe,
@@ -46,7 +48,7 @@ export const defaultLoginDeps = (): LoginDeps => ({
 });
 
 export type LoginResult =
-  | { kind: "oauth"; token: TokenResponse; clientId: string }
+  | { kind: "oauth"; tokens: OAuthTokens }
   | { kind: "key"; key: string }
   | { kind: "cancelled" }
   | { kind: "failed"; message: string };
@@ -57,15 +59,21 @@ export interface LoginTarget {
   /** Host label, e.g. `api.honcho.dev`. */
   endpoint: string;
   workspace: string;
+  /** The client of pi's current grant, reused so browser sign-in doesn't register another. */
   registeredClientId(): string | undefined;
-  rememberClient(clientId: string): void;
   /** Footer shows "signing in…" while true. */
   setSigningIn(on: boolean): void;
 }
 
+/** pi's and harness core's OAuthError share a name and a `code`. */
+const oauthError = (error: unknown): { code: string; description?: string } | undefined =>
+  (error as { name?: string } | null)?.name === "OAuthError"
+    ? (error as { code: string; description?: string })
+    : undefined;
+
 export const isCancelled = (error: unknown): boolean =>
   (error as { name?: string } | null)?.name === "AbortError" ||
-  (error instanceof OAuthError && error.code === "cancelled");
+  oauthError(error)?.code === "cancelled";
 
 /** SSH sessions usually can't open a local browser. */
 const preferredMethod = (env: Env): LoginMethod =>
@@ -108,8 +116,10 @@ export const checkKey = async (
 };
 
 export const describeLoginError = (error: unknown, endpoint: string): string => {
-  if (error instanceof OAuthError) {
-    switch (error.code) {
+  const oauth = oauthError(error);
+  if (oauth) {
+    const description = oauth.description ?? (error as Error).message;
+    switch (oauth.code) {
       case "access_denied":
         return "Sign-in was denied on the approval page.";
       case "expired_token":
@@ -121,13 +131,13 @@ export const describeLoginError = (error: unknown, endpoint: string): string => 
       case "state_mismatch":
         return "That URL belongs to a different sign-in attempt. Run /honcho login to start over.";
       case "connection_error":
-        return `Couldn't reach ${endpoint}${error.description ? `: ${error.description}` : ""}.`;
+        return `Couldn't reach ${endpoint}${description && description !== oauth.code ? `: ${description}` : ""}.`;
       case "unsupported_grant_type":
         return `Device sign-in isn't available on ${endpoint}. Try /honcho login browser or /honcho login key.`;
       case "registration_unavailable":
         return `Browser sign-in isn't available on ${endpoint}. Try /honcho login device or /honcho login key.`;
       default:
-        return `Sign-in failed: ${error.description ?? error.code}`;
+        return `Sign-in failed: ${description || oauth.code}`;
     }
   }
   if (classify(error) === "unreachable") {
@@ -171,15 +181,10 @@ const browserFlow = async (
 ): Promise<LoginResult> => {
   const { signal } = view;
   view.show(new BusyScreen(TITLES.browser, "Preparing browser sign-in…"));
-  const remembered = target.registeredClientId();
   const choice = await abortable(
-    deps.chooseClient(as, "browser", { registeredClientId: remembered }),
+    deps.chooseClient(as, "browser", { registeredClientId: target.registeredClientId() }),
     signal,
   );
-  // A registered client is kept even if this attempt is cancelled, so retries reuse it instead of registering again
-  if (choice.registered && choice.clientId !== remembered) {
-    target.rememberClient(choice.clientId);
-  }
   const starting = deps.startBrowserLogin(as, choice.clientId);
   signal.addEventListener(
     "abort",
@@ -203,7 +208,7 @@ const browserFlow = async (
       ),
     );
     const token = await abortable(login.result, signal);
-    return { kind: "oauth", token, clientId: choice.clientId };
+    return { kind: "oauth", tokens: toTokens(token, choice.clientId) };
   } finally {
     login.cancel();
   }
@@ -218,15 +223,22 @@ const deviceFlow = async (
   const { signal } = view;
   view.show(new BusyScreen(TITLES.device, `Requesting a code from ${target.endpoint}…`));
   const choice = await abortable(deps.chooseClient(as, "device"), signal);
-  const code = await deps.requestDeviceCode(as, choice.clientId, { signal });
+  const code = await abortable(
+    deps.requestDeviceCode({
+      clientId: choice.clientId,
+      source: SOURCE,
+      ...(as.deviceAuthorizationEndpoint ? { deviceUrl: as.deviceAuthorizationEndpoint } : {}),
+    }),
+    signal,
+  );
   target.setSigningIn(true);
   view.show(
     new DeviceScreen(
       {
-        verificationUri: code.verification_uri,
-        verificationUriComplete: code.verification_uri_complete,
-        userCode: code.user_code,
-        expiresAt: deps.now() + code.expires_in * 1000,
+        verificationUri: code.verificationUri,
+        verificationUriComplete: code.verificationUriComplete,
+        userCode: code.userCode,
+        expiresAt: deps.now() + code.expiresIn * 1000,
         note: choice.note,
       },
       { copy: deps.copy, open: deps.openBrowser },
@@ -234,8 +246,12 @@ const deviceFlow = async (
       deps.env,
     ),
   );
-  const token = await deps.pollDeviceToken(as, choice.clientId, code, { signal });
-  return { kind: "oauth", token, clientId: choice.clientId };
+  const tokens = await deps.pollForToken(code, {
+    clientId: choice.clientId,
+    tokenUrl: as.tokenEndpoint,
+    sleep: (ms) => sleep(ms, signal),
+  });
+  return { kind: "oauth", tokens };
 };
 
 const pickAndRun = async (
@@ -249,7 +265,10 @@ const pickAndRun = async (
   }
   const picker = new PickerScreen(target.endpoint, Boolean(deps.env.HONCHO_API_KEY));
   view.show(method ? new BusyScreen(TITLES[method], `Checking ${target.endpoint}…`) : picker);
-  const as = await abortable(deps.discover(target.baseUrl), view.signal);
+  // OAuth is Honcho cloud only; a self-hosted server signs in with a key
+  const as = isCloud(target.baseUrl)
+    ? await abortable(deps.discover(target.baseUrl), view.signal)
+    : null;
   let chosen: LoginMethod | undefined = method;
   // An explicit browser or device request falls back to the picker when the endpoint has no OAuth
   if (!chosen || !as) {

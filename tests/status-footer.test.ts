@@ -63,10 +63,6 @@ describe("renderFooter copy (StatusLine.dc.html)", () => {
     );
   });
 
-  it("turned off", () => {
-    expect(plain({ kind: "off" })).toBe("○ honcho  off · /honcho on");
-  });
-
   it("connecting, signing in and error", () => {
     expect(plain({ kind: "connecting" })).toBe("◐ honcho  connecting…");
     expect(plain({ kind: "signing-in" }, 2)).toBe("◑ honcho  signing in…");
@@ -110,10 +106,6 @@ describe("renderFooter colors", () => {
     expect(tagged({ kind: "error", message: "bad" })).toBe(
       "<error>▲</error> <accent>honcho</accent><error>  bad</error>",
     );
-  });
-
-  it("off: the whole line dim", () => {
-    expect(tagged({ kind: "off" })).toBe("<dim>○ honcho  off · /honcho on</dim>");
   });
 });
 

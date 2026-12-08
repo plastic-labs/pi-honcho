@@ -1,15 +1,15 @@
-import { REFRESH_SKEW_S } from "../auth/credentials.js";
 import type { Credential, CredentialSource } from "../auth/credentials.js";
 import { withTimeout } from "../honcho.js";
 import { TOOL_NAMES } from "../runtime.js";
 import type { Connection, HonchoRuntime, RuntimePhase } from "../runtime.js";
-import { deriveSessionName, sessionsMap } from "../session-name.js";
 import { endpointLabel } from "../settings.js";
 import type { PiSettings } from "../settings.js";
 import { scopeTag } from "./entries.js";
 import type { AccountMethod, ScopeTag, StatusSnapshot } from "./entries.js";
 
 export const STATUS_TIMEOUT_MS = 5_000;
+/** Core refreshes an OAuth access token this long before it expires. */
+const REFRESH_SKEW_S = 60;
 
 export interface CollectOptions {
   /** Bound for each read and for the reconnect attempt. */
@@ -21,7 +21,6 @@ const STATES: Record<RuntimePhase, StatusSnapshot["state"]> = {
   idle: "connecting",
   connecting: "connecting",
   connected: "connected",
-  off: "off",
   "signed-out": "signed-out",
   expired: "expired",
   unreachable: "unreachable",
@@ -30,14 +29,12 @@ const STATES: Record<RuntimePhase, StatusSnapshot["state"]> = {
 
 const METHODS: Record<CredentialSource, AccountMethod> = {
   oauth: "oauth",
-  "pi-key": "api key",
-  "shared-key": "api key",
+  apiKey: "api key",
   env: "env key",
 };
 const SCOPES: Record<CredentialSource, ScopeTag> = {
-  oauth: "shared",
-  "shared-key": "shared",
-  "pi-key": "pi only",
+  oauth: "pi only",
+  apiKey: "pi only",
   env: "env",
 };
 
@@ -124,41 +121,40 @@ const accountOf = (
     method: METHODS[credential.source],
     scope: SCOPES[credential.source],
   };
-  if (live && credential.source === "oauth" && credential.grant) {
+  if (live && credential.source === "oauth" && credential.expiresAt) {
     account.renewsInMin = Math.max(
       0,
-      Math.floor((credential.grant.accessExpiresAt - REFRESH_SKEW_S - now / 1000) / 60),
+      Math.floor((credential.expiresAt - REFRESH_SKEW_S - now / 1000) / 60),
     );
   }
   return account;
 };
 
 const peersScope = (sources: PiSettings["sources"]): ScopeTag => {
-  const tags = [scopeTag(sources.peerName, true), scopeTag(sources.aiPeer, false)];
+  const tags = [scopeTag(sources.peerName), scopeTag(sources.aiPeer)];
   if (tags.includes("env")) {
     return "env";
   }
-  return tags.includes("pi only") ? "pi only" : "shared";
+  return tags.includes("pi only") ? "pi only" : "default";
 };
 
-/** The connected session, else the name this directory would map to; git-branch needs git, so it waits for a connect. */
+/** `note` when a 1.0.x env name supplied the workspace. */
+const workspaceNote = (settings: PiSettings): { note?: string } => {
+  const legacy = settings.legacyEnv.find((l) => l.field === "workspace");
+  return legacy ? { note: `from ${legacy.old}` } : {};
+};
+
+/** The connected session, else the name pi's session id maps to. */
 const sessionOf = (runtime: HonchoRuntime): StatusSnapshot["session"] => {
-  const { settings } = runtime;
   let name = runtime.connection?.sessionName ?? runtime.sessionName;
-  if (!name && settings.sessionStrategy !== "git-branch") {
+  if (!name) {
     try {
-      name = deriveSessionName({
-        strategy: settings.sessionStrategy,
-        cwd: runtime.ctx?.cwd ?? process.cwd(),
-        peerName: settings.peerName,
-        sessions: sessionsMap(runtime.file),
-        instanceId: runtime.ctx?.sessionManager.getSessionId(),
-      });
+      name = runtime.resolveSessionName();
     } catch {
       // Stale ctx after a session replacement
     }
   }
-  return name ? { name, strategy: settings.sessionStrategy } : undefined;
+  return name ? { name, scopes: runtime.scopes } : undefined;
 };
 
 /** Everything the `/honcho` panel shows; network reads are bounded and never throw. */
@@ -179,27 +175,18 @@ export const collectStatus = async (
   const state = STATES[runtime.phase];
   const connected = state === "connected";
   const endpoint = endpointLabel(settings.baseUrl);
-  const { sessionStart, perTurn, reasoning, maxConclusions } = settings.injection;
   const snapshot: StatusSnapshot = {
     state,
     endpoint,
     account: accountOf(settings.peerName, runtime.credential, connected, opts.now ?? Date.now()),
-    workspace: { value: settings.workspace, scope: scopeTag(settings.sources.workspace, false) },
+    workspace: {
+      value: settings.workspace,
+      scope: scopeTag(settings.sources.workspace),
+      ...workspaceNote(settings),
+    },
     peers: { user: settings.peerName, ai: settings.aiPeer, scope: peersScope(settings.sources) },
     session: sessionOf(runtime),
-    injection: {
-      sessionStart: [
-        ...(sessionStart.summary ? ["summary"] : []),
-        ...(sessionStart.peerCard ? ["peer card"] : []),
-      ],
-      perTurn,
-      reasoning,
-      maxConclusions,
-    },
-    tools: [
-      ...(settings.tools.chat ? [TOOL_NAMES.chat] : []),
-      ...(settings.tools.search ? [TOOL_NAMES.search] : []),
-    ],
+    tools: [TOOL_NAMES.chat, TOOL_NAMES.search],
     warnings: [...settings.warnings],
   };
 

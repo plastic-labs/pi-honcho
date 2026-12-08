@@ -1,30 +1,19 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { CustomMessageEntry, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { HonchoError, UnprocessableEntityError } from "@honcho-ai/sdk";
-import type { Peer } from "@honcho-ai/sdk";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { collapseSkillBlock, extractMessages } from "../../extensions/capture.js";
 import { errorMessage } from "../../extensions/honcho.js";
 import honcho from "../../extensions/index.js";
-import {
-  MAX_QUERY_CHARS,
-  applyTemplate,
-  buildQuery,
-  clampText,
-  recallForTurn,
-} from "../../extensions/memory.js";
-import type { TurnDetails } from "../../extensions/memory.js";
 import { HonchoRuntime } from "../../extensions/runtime.js";
-import { DEFAULT_DIALECTIC_TEMPLATE, resolveSettings } from "../../extensions/settings.js";
 import { MockHoncho } from "./mock-honcho.js";
-import { messageText, startPi, systemSections } from "./pi-harness.js";
+import { messageText, startPi } from "./pi-harness.js";
 import type { PiHarness, ProviderRequest } from "./pi-harness.js";
 
 const TIMEOUT = 5_000;
 const API_KEY = "hch-test-key";
-const NOT_ASKED = "the dialectic should not be asked";
 const RESOURCE = { source: "test", scope: "temporary", origin: "top-level" } as const;
 
 const mock = new MockHoncho();
@@ -94,8 +83,7 @@ afterEach(async () => {
 /** Writes `~/.honcho/config.json` with a pi-scoped key; `pi` merges into `hosts.pi`. */
 const writeConfig = (pi: Record<string, unknown> = {}) => {
   const config = {
-    peerName: "user",
-    hosts: { pi: { apiKey: API_KEY, workspace: "testws", aiPeer: "ai", ...pi } },
+    hosts: { pi: { apiKey: API_KEY, peerName: "user", workspace: "testws", aiPeer: "ai", ...pi } },
   };
   writeFileSync(configPath, JSON.stringify(config, null, 2));
 };
@@ -136,14 +124,6 @@ const request = (pi: PiHarness, n = 0): ProviderRequest => {
 const userTexts = (req: ProviderRequest) =>
   req.messages.filter((m) => m.role === "user").map(messageText);
 
-const turnMessages = (pi: PiHarness) =>
-  pi
-    .entries()
-    .filter(
-      (e): e is CustomMessageEntry<TurnDetails> =>
-        e.type === "custom_message" && e.customType === "honcho-turn",
-    );
-
 const savedMessages = () =>
   mock
     .calls("messages")
@@ -151,91 +131,13 @@ const savedMessages = () =>
 
 const waitForSaved = (count: number) => mock.waitFor(() => savedMessages().length >= count, 3_000);
 
-const chatQueries = () =>
-  mock.calls("chat").map((r) => String((r.body as { query?: unknown }).query));
-
 const writeResource = (path: string, body: string) => {
   mkdirSync(join(path, ".."), { recursive: true });
   writeFileSync(path, body);
   return path;
 };
 
-describe("long prompts", () => {
-  it("clamps the per-turn dialectic query to Honcho's limit", { timeout: TIMEOUT }, async () => {
-    mock.data.chatAnswer = "Ada wrote the parser.";
-    const pi = await boot();
-    pi.script("Looking at it.");
-    const prompt = `Why does this parse fail?\n${"x".repeat(12_000)}\nEND-OF-LOG`;
-    await pi.session.prompt(prompt);
-
-    const [query = ""] = chatQueries();
-    expect(query.length).toBeLessThanOrEqual(MAX_QUERY_CHARS);
-    expect(query).toContain("Relevant to: Why does this parse fail?");
-    expect(query).toContain("\n[…]\n");
-    expect(query.endsWith("END-OF-LOG")).toBe(true);
-    expect(userTexts(request(pi)).at(-1)).toContain("Ada wrote the parser.");
-    expect(pi.notifications).toEqual([]);
-  });
-
-  it("clamps the context-mode search query to 2,000 characters", { timeout: TIMEOUT }, async () => {
-    const pi = await boot({ injection: { perTurn: "context" } });
-    pi.script("Looking at it.");
-    await pi.session.prompt(`Why does this parse fail?\n${"y".repeat(5_000)}\nEND-OF-LOG`);
-
-    const searchQuery = mock.calls("context")[0]?.query.search_query ?? "";
-    expect(searchQuery.length).toBeLessThanOrEqual(2_000);
-    expect(searchQuery.startsWith("Why does this parse fail?")).toBe(true);
-    expect(searchQuery.endsWith("END-OF-LOG")).toBe(true);
-  });
-
-  it("buildQuery fits a huge prompt into the default template", () => {
-    const query = buildQuery(DEFAULT_DIALECTIC_TEMPLATE, `HEAD ${"a".repeat(30_000)} TAIL`);
-    expect(query.length).toBeLessThanOrEqual(MAX_QUERY_CHARS);
-    expect(query.startsWith(DEFAULT_DIALECTIC_TEMPLATE.replace("%{user_query}", "HEAD "))).toBe(
-      true,
-    );
-    expect(query.endsWith(" TAIL")).toBe(true);
-  });
-
-  it("buildQuery fits a template without the placeholder and leaves short prompts alone", () => {
-    const template = "Background notes about the user for:";
-    const query = buildQuery(template, "b".repeat(20_000));
-    expect(query.length).toBeLessThanOrEqual(MAX_QUERY_CHARS);
-    expect(query.startsWith(`${template}\n\nbbb`)).toBe(true);
-    expect(buildQuery(template, "short $& prompt")).toBe(
-      applyTemplate(template, "short $& prompt"),
-    );
-    expect(buildQuery(DEFAULT_DIALECTIC_TEMPLATE, "short")).toBe(
-      applyTemplate(DEFAULT_DIALECTIC_TEMPLATE, "short"),
-    );
-  });
-
-  // Bug: buildQuery budgets for one copy of the prompt, so a template that uses %{user_query} twice still overflows
-  it("buildQuery fits a template that repeats the placeholder", () => {
-    const query = buildQuery("First %{user_query}, then again: %{user_query}", "c".repeat(20_000));
-    expect(query.length).toBeLessThanOrEqual(MAX_QUERY_CHARS);
-  });
-
-  it("clampText keeps the head and tail within the budget", () => {
-    const text = `${"h".repeat(3_000)}${"t".repeat(3_000)}`;
-    const clamped = clampText(text, 2_000);
-    expect(clamped.length).toBe(2_000);
-    expect(clamped.startsWith("hhh")).toBe(true);
-    expect(clamped.endsWith("ttt")).toBe(true);
-    expect(clampText("short", 2_000)).toBe("short");
-  });
-
-  it("recallForTurn clamps the context search query", async () => {
-    const context = vi.fn(async (_opts: { searchQuery: string }) => ({ representation: "" }));
-    const peers = { userPeer: { context }, dialecticPeer: {} } as unknown as {
-      userPeer: Peer;
-      dialecticPeer: Peer;
-    };
-    const settings = resolveSettings({ hosts: { pi: { injection: { perTurn: "context" } } } }, {});
-    await recallForTurn(peers, settings, "z".repeat(9_000));
-    expect(context.mock.calls[0]?.[0].searchQuery.length).toBeLessThanOrEqual(2_000);
-  });
-
+describe("errors", () => {
   it("errorMessage reads FastAPI's array detail on a 422", () => {
     const detail = [
       {
@@ -254,35 +156,6 @@ describe("long prompts", () => {
       "plain message",
     );
   });
-});
-
-describe("per-turn system section", () => {
-  it(
-    "drops the honcho_chat hint on the next turn after honcho_chat is turned off",
-    { timeout: TIMEOUT },
-    async () => {
-      mock.data.peerCard = ["Name: Ada"];
-      const pi = await boot({ injection: { perTurn: "off" } });
-      pi.script("first reply", "second reply");
-      await pi.session.prompt("Where do the retry settings live?");
-      const before = systemSections(request(pi, 0)).honcho_memory ?? "";
-      expect(before).toContain("Use honcho_chat");
-      expect(before).toContain("Use honcho_search");
-
-      writeConfig({ injection: { perTurn: "off" }, tools: { honcho_chat: false } });
-      await runtimeOf().refreshSettings();
-      await pi.session.prompt("And how are retries logged?");
-
-      const after = systemSections(request(pi, 1)).honcho_memory ?? "";
-      expect(after).not.toContain("honcho_chat");
-      expect(after).toContain("Use honcho_search");
-      expect(after).toContain("- Name: Ada");
-      expect(pi.session.getActiveToolNames()).not.toContain("honcho_chat");
-      // Settled without a reconnect or a refetch
-      expect(mock.calls("session")).toHaveLength(1);
-      expect(mock.calls("card")).toHaveLength(1);
-    },
-  );
 });
 
 describe("saving messages", () => {
@@ -321,10 +194,9 @@ describe("saving messages", () => {
 
 describe("skills, prompt templates and extension prompts", () => {
   it(
-    "saves a prompt template as typed and never sends its body as a recall query",
+    "sends a prompt template to the model but saves only the reply, not the slash command",
     { timeout: TIMEOUT },
     async () => {
-      mock.data.chatAnswer = NOT_ASKED;
       const pi = await boot();
       const template = writeResource(
         join(root, "prompts", "review.md"),
@@ -340,50 +212,34 @@ describe("skills, prompt templates and extension prompts", () => {
       expect(userTexts(request(pi))[0]).toContain(
         "You are a strict reviewer. Demand full test coverage. Focus: auth module",
       );
-      // Recall keys off the typed text, which reads as a slash command
-      expect(chatQueries()).toEqual([]);
-      expect(turnMessages(pi)).toHaveLength(0);
-      await waitForSaved(2);
-      expect(savedMessages().map((m) => [m.peer_id, m.content])).toEqual([
-        ["user", "/review auth module"],
-        ["ai", "Reviewed."],
-      ]);
+      await waitForSaved(1);
+      expect(savedMessages().map((m) => [m.peer_id, m.content])).toEqual([["ai", "Reviewed."]]);
     },
   );
 
-  it(
-    "saves a skill invocation as typed instead of the skill body",
-    { timeout: TIMEOUT },
-    async () => {
-      mock.data.chatAnswer = NOT_ASKED;
-      const pi = await boot();
-      const skill = writeResource(
-        join(root, "skills", "deploy", "SKILL.md"),
-        "---\nname: deploy\ndescription: Ship a build to an environment\n---\nRun the deploy script, then watch the dashboards.\n",
-      );
-      pi.session.resourceLoader.extendResources({
-        skillPaths: [{ path: skill, metadata: RESOURCE }],
-      });
-      pi.script("Deployed.");
-      await pi.session.prompt("/skill:deploy staging tonight");
+  it("saves neither a skill invocation nor the skill body", { timeout: TIMEOUT }, async () => {
+    const pi = await boot();
+    const skill = writeResource(
+      join(root, "skills", "deploy", "SKILL.md"),
+      "---\nname: deploy\ndescription: Ship a build to an environment\n---\nRun the deploy script, then watch the dashboards.\n",
+    );
+    pi.session.resourceLoader.extendResources({
+      skillPaths: [{ path: skill, metadata: RESOURCE }],
+    });
+    pi.script("Deployed.");
+    await pi.session.prompt("/skill:deploy staging tonight");
 
-      const [sent = ""] = userTexts(request(pi));
-      expect(sent).toMatch(/^<skill name="deploy" location="[^"]+SKILL\.md">\n/);
-      expect(sent).toContain("Run the deploy script, then watch the dashboards.");
-      expect(chatQueries()).toEqual([]);
-      await waitForSaved(2);
-      expect(savedMessages().map((m) => [m.peer_id, m.content])).toEqual([
-        ["user", "/skill:deploy staging tonight"],
-        ["ai", "Deployed."],
-      ]);
-    },
-  );
+    const [sent = ""] = userTexts(request(pi));
+    expect(sent).toMatch(/^<skill name="deploy" location="[^"]+SKILL\.md">\n/);
+    expect(sent).toContain("Run the deploy script, then watch the dashboards.");
+    await waitForSaved(1);
+    expect(savedMessages().map((m) => [m.peer_id, m.content])).toEqual([["ai", "Deployed."]]);
+  });
 
   it(
-    "recalls and saves the typed text when another extension rewrites the input",
+    "saves the typed text when another extension rewrites the input",
     { timeout: TIMEOUT },
     async () => {
-      mock.data.chatAnswer = "Retries cap at 5.";
       const pi = await boot({}, (api) => {
         // Registered after honcho, so honcho captures the text before this rewrite
         api.on("input", (event) => ({
@@ -397,10 +253,6 @@ describe("skills, prompt templates and extension prompts", () => {
       expect(userTexts(request(pi))[0]).toBe(
         "What did we decide about retries?\n\n[open files: retry.ts, queue.ts]",
       );
-      expect(chatQueries()).toEqual([
-        expect.stringMatching(/Relevant to: What did we decide about retries\?$/),
-      ]);
-      expect(turnMessages(pi)[0]?.details?.query).toBe("What did we decide about retries?");
       await waitForSaved(2);
       expect(savedMessages().map((m) => m.content)).toEqual([
         "What did we decide about retries?",
@@ -409,36 +261,26 @@ describe("skills, prompt templates and extension prompts", () => {
     },
   );
 
-  it(
-    "gives an extension's prompt no recall and doesn't save it as the user's words",
-    { timeout: TIMEOUT },
-    async () => {
-      mock.data.peerCard = ["Name: Ada"];
-      mock.data.chatAnswer = NOT_ASKED;
-      let other: ExtensionAPI | undefined;
-      const pi = await boot({}, (api) => {
-        other = api;
-      });
-      pi.script("Here is the release summary.");
-      other?.sendUserMessage("Summarize the release notes for v2");
-      await vi.waitFor(() => expect(pi.requests).toHaveLength(1));
-      await pi.session.waitForIdle();
+  it("never saves a run another extension started", { timeout: TIMEOUT }, async () => {
+    mock.data.peerCard = ["Name: Ada"];
+    let other: ExtensionAPI | undefined;
+    const pi = await boot({}, (api) => {
+      other = api;
+    });
+    pi.script("Here is the release summary.");
+    other?.sendUserMessage("Summarize the release notes for v2");
+    await vi.waitFor(() => expect(pi.requests).toHaveLength(1));
+    await pi.session.waitForIdle();
 
-      expect(userTexts(request(pi))).toEqual(["Summarize the release notes for v2"]);
-      expect(chatQueries()).toEqual([]);
-      expect(turnMessages(pi)).toHaveLength(0);
-      await waitForSaved(1);
-      expect(savedMessages().map((m) => [m.peer_id, m.content])).toEqual([
-        ["ai", "Here is the release summary."],
-      ]);
-    },
-  );
+    expect(userTexts(request(pi))).toEqual(["Summarize the release notes for v2"]);
+    await quiesce();
+    expect(mock.calls("messages")).toEqual([]);
+  });
 
   it(
     "pairs the next typed prompt correctly after an extension's prompt",
     { timeout: TIMEOUT },
     async () => {
-      mock.data.chatAnswer = "Ada owns the release.";
       let other: ExtensionAPI | undefined;
       const pi = await boot({}, (api) => {
         other = api;
@@ -449,12 +291,8 @@ describe("skills, prompt templates and extension prompts", () => {
       await pi.session.waitForIdle();
       await pi.session.prompt("Who owns the release?");
 
-      expect(chatQueries()).toEqual([
-        expect.stringMatching(/Relevant to: Who owns the release\?$/),
-      ]);
-      await waitForSaved(3);
+      await waitForSaved(2);
       expect(savedMessages().map((m) => [m.peer_id, m.content])).toEqual([
-        ["ai", "Summary."],
         ["user", "Who owns the release?"],
         ["ai", "Ada does."],
       ]);
@@ -467,7 +305,7 @@ describe("skills, prompt templates and extension prompts", () => {
     { timeout: TIMEOUT },
     async () => {
       let other: ExtensionAPI | undefined;
-      const pi = await boot({ injection: { perTurn: "off" } }, (api) => {
+      const pi = await boot({}, (api) => {
         other = api;
       });
       pi.script(() => {
@@ -497,7 +335,7 @@ describe("capture of typed prompts", () => {
     expect(collapseSkillBlock("just a message")).toBe("just a message");
   });
 
-  it("extractMessages saves the run's prompt as typed and collapses later skill blocks", () => {
+  it("extractMessages saves the run's prompt as typed and drops slash commands and skill blocks", () => {
     const expanded = "You are a strict reviewer. Focus: auth";
     const messages = [
       { role: "user", content: [{ type: "text", text: expanded }] },
@@ -508,18 +346,24 @@ describe("capture of typed prompts", () => {
       extractMessages(messages, { expanded, typed: "/review auth", fromExtension: false }).map(
         (m) => m.text,
       ),
-    ).toEqual(["/review auth", "Reviewed.", "/skill:deploy now"]);
+    ).toEqual(["Reviewed."]);
     expect(
-      extractMessages(messages, { expanded, typed: expanded, fromExtension: true }).map(
-        (m) => m.text,
-      ),
-    ).toEqual(["Reviewed.", "/skill:deploy now"]);
+      extractMessages(messages, {
+        expanded,
+        typed: "review the auth module",
+        fromExtension: false,
+      }).map((m) => m.text),
+    ).toEqual(["review the auth module", "Reviewed."]);
+    // A prompt that opens with an absolute path is text, not a command
+    expect(
+      extractMessages([{ role: "user", content: "/tmp is full again" }]).map((m) => m.text),
+    ).toEqual(["/tmp is full again"]);
   });
 
   // Bug: extractMessages passes the typed text to String.replace as a replacement pattern, so `$&` and `$$` are expanded
   it("extractMessages keeps `$` sequences in the typed prompt literal", () => {
     const expanded = "Template body. Focus: price $& tax";
-    const typed = "/review price $& tax";
+    const typed = "review price $& tax";
     const [saved] = extractMessages([{ role: "user", content: expanded }], {
       expanded,
       typed,

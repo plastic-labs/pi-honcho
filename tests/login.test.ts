@@ -23,7 +23,7 @@ const strip = (lines: string[]) => lines.map((line) => stripTerminalSequences(li
 const NOW = 1_000_000;
 const KEY = `hch-v3-${"x".repeat(28)}4f2a`;
 const AUTHORIZE_URL =
-  "https://app.honcho.dev/authorize?client_id=honcho-pi&redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2Fcallback&scope=write&response_type=code&code_challenge=abcdefghijklmnopqrstuvwxyz0123456789&code_challenge_method=S256&state=xyz";
+  "https://app.honcho.dev/authorize?client_id=pi-honcho&redirect_uri=http%3A%2F%2F127.0.0.1%3A53682%2Fcallback&scope=write&response_type=code&code_challenge=abcdefghijklmnopqrstuvwxyz0123456789&code_challenge_method=S256&state=xyz";
 
 const views: LoginView[] = [];
 const view = () => {

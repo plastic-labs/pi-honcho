@@ -1,27 +1,20 @@
-import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { AuthenticationError, ServerError } from "@honcho-ai/sdk";
+import { ServerError } from "@honcho-ai/sdk";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  CredentialStore,
-  SignInExpiredError,
-  isGrantDead,
-} from "../extensions/auth/credentials.js";
-import type { StoredGrant } from "../extensions/auth/credentials.js";
-import type { Fetch } from "../extensions/auth/oauth.js";
-import { setEnabled } from "../extensions/commands.js";
 import type { JsonObject } from "../extensions/config-file.js";
-import { tokenOf } from "../extensions/honcho.js";
-import { HonchoRuntime } from "../extensions/runtime.js";
+import {
+  CLI_SIGN_IN_NOTICE,
+  HonchoRuntime,
+  SCOPES_DENIED_NOTICE,
+  isNewToHoncho,
+} from "../extensions/runtime.js";
 import { MockHoncho } from "./integration/mock-honcho.js";
 
 const TIMEOUT = 5_000;
 const API_KEY = "hch-pi-key";
-const SHARED_KEY = "hch-shared-key";
-const OFF = "Honcho is off for pi. Run /honcho on to turn it back on.";
 const SIGNED_OUT = "Not signed in to Honcho. Run /honcho login.";
 
 const mock = new MockHoncho();
@@ -89,87 +82,18 @@ afterEach(async () => {
   await quiesce();
 });
 
-// The dead-grant registry is process-wide, so every grant gets unique tokens
-const uid = () => randomBytes(6).toString("hex");
-const nowS = () => Date.now() / 1000;
-
-const makeGrant = (over: Partial<StoredGrant> = {}): StoredGrant => ({
-  accessToken: `hch-at-${uid()}`,
-  refreshToken: `hch-rt-${uid()}`,
-  accessExpiresAt: nowS() + 3600,
-  clientId: "honcho-cli",
-  scope: "write",
-  host: mock.baseUrl,
-  ...over,
-});
-
 const writeConfig = (config: JsonObject) => {
   writeFileSync(configPath, JSON.stringify(config, null, 2));
 };
 
-const readConfig = (): JsonObject => JSON.parse(readFileSync(configPath, "utf8")) as JsonObject;
-
 /** A pi-scoped API key; `pi` merges into `hosts.pi`. */
 const keyConfig = (pi: JsonObject = {}): JsonObject => ({
-  peerName: "user",
-  hosts: { pi: { apiKey: API_KEY, workspace: "ws1", aiPeer: "ai", ...pi } },
-});
-
-/** A root OAuth grant in honcho-cli's shape and no pi key. */
-const oauthConfig = (grant: StoredGrant, extra: JsonObject = {}): JsonObject => ({
-  peerName: "user",
-  ...extra,
-  oauth: { ...grant },
-  hosts: { pi: { workspace: "ws1", aiPeer: "ai" } },
+  hosts: { pi: { apiKey: API_KEY, peerName: "user", workspace: "ws1", aiPeer: "ai", ...pi } },
 });
 
 const signedOutConfig = (): JsonObject => ({
-  peerName: "user",
-  hosts: { pi: { workspace: "ws1", aiPeer: "ai" } },
+  hosts: { pi: { peerName: "user", workspace: "ws1", aiPeer: "ai" } },
 });
-
-const tokenResponse = (access: string, refresh: string) =>
-  Response.json({
-    access_token: access,
-    refresh_token: refresh,
-    token_type: "Bearer",
-    expires_in: 3600,
-    scope: "write",
-  });
-
-const urlOf = (input: string | URL | Request): string =>
-  typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-
-/** Fake authorization server: no discovery document, so the default token and revoke endpoints. */
-const authServer = (onToken: () => Response | Promise<Response>) => {
-  const tokenCalls: Record<string, string>[] = [];
-  const revokeCalls: Record<string, string>[] = [];
-  const fetchImpl: Fetch = async (input, init) => {
-    const url = urlOf(input);
-    const form = init?.body instanceof URLSearchParams ? Object.fromEntries(init.body) : {};
-    if (url.endsWith("/.well-known/oauth-authorization-server")) {
-      return new Response("not found", { status: 404 });
-    }
-    if (url.endsWith("/oauth/token")) {
-      tokenCalls.push(form);
-      return onToken();
-    }
-    if (url.endsWith("/oauth/revoke")) {
-      revokeCalls.push(form);
-      return Response.json({});
-    }
-    return new Response("unexpected", { status: 500 });
-  };
-  return { fetchImpl, tokenCalls, revokeCalls };
-};
-
-const deferred = <T>() => {
-  let settle: (value: T) => void = () => {};
-  const promise = new Promise<T>((resolve) => {
-    settle = resolve;
-  });
-  return { promise, resolve: (value: T) => settle(value) };
-};
 
 const fakePi = () => {
   let active = ["read", "honcho_chat", "honcho_search"];
@@ -197,28 +121,22 @@ const fakeCtx = () =>
     ui: { setStatus: () => {}, notify: () => {}, theme: {} },
   }) as unknown as ExtensionContext;
 
-/** A runtime on a fake pi; `fetchImpl` backs its credential store's OAuth calls. */
-const makeRuntime = (fetchImpl?: Fetch) => {
+/** A runtime on a fake pi. */
+const makeRuntime = () => {
   const pi = fakePi();
   const runtime = new HonchoRuntime(pi.api);
-  if (fetchImpl) {
-    Object.assign(runtime, { store: new CredentialStore({ path: configPath, fetchImpl }) });
-  }
   runtimes.push(runtime);
   return { runtime, pi };
 };
 
 /** Starts the runtime as session_start does and returns its connect attempt. */
-const start = (runtime: HonchoRuntime) => {
-  runtime.start(fakeCtx());
+const start = (runtime: HonchoRuntime, opts: { newSession?: boolean } = {}) => {
+  runtime.start(fakeCtx(), opts);
   return runtime.connect();
 };
 
 const reconnectTimer = (runtime: HonchoRuntime): unknown =>
   (runtime as unknown as { reconnectTimer?: unknown }).reconnectTimer;
-
-const authHeaders = (route: Parameters<MockHoncho["calls"]>[0]) =>
-  mock.calls(route).map((r) => r.headers.authorization);
 
 /** Steps fake time forward while real sockets make progress, until `check` passes. */
 const advanceUntil = async (check: () => void, maxFakeMs = 5_000): Promise<void> => {
@@ -236,90 +154,158 @@ const advanceUntil = async (check: () => void, maxFakeMs = 5_000): Promise<void>
   }
 };
 
-describe("connect with an OAuth grant", () => {
+describe("session scopes", () => {
   it(
-    "refreshes a token rejected at connect and retries on fresh clients",
+    "attaches the repo and host scopes when pi's session is new, and never again",
     { timeout: TIMEOUT },
     async () => {
-      const old = makeGrant();
-      const next = { access: `hch-at-${uid()}`, refresh: `hch-rt-${uid()}` };
-      writeConfig(oauthConfig(old));
-      // The access token was superseded server-side, e.g. honcho-cli refreshed it
-      mock.fail("workspace", { status: 401, detail: "Invalid or expired access token", times: 1 });
-      const auth = authServer(() => tokenResponse(next.access, next.refresh));
-      const { runtime } = makeRuntime(auth.fetchImpl);
+      writeConfig(keyConfig());
+      const { runtime } = makeRuntime();
+      await start(runtime, { newSession: true });
+      await runtime.restart();
+      const resumed = makeRuntime().runtime;
+      await start(resumed, { newSession: false });
 
-      const connection = await start(runtime);
-
-      expect(runtime.phase).toBe("connected");
-      // The SDK memoizes the rejected workspace call, so only fresh clients reach the network again
-      expect(authHeaders("workspace")).toEqual([
-        `Bearer ${old.accessToken}`,
-        `Bearer ${next.access}`,
-      ]);
-      expect(authHeaders("session")).toEqual([`Bearer ${next.access}`]);
-      expect(auth.tokenCalls).toEqual([
-        expect.objectContaining({ grant_type: "refresh_token", refresh_token: old.refreshToken }),
-      ]);
-      expect(readConfig().oauth).toMatchObject({
-        accessToken: next.access,
-        refreshToken: next.refresh,
-      });
-      expect(runtime.credential?.token).toBe(next.access);
-      expect(connection?.credential.token).toBe(next.access);
-      expect(connection && tokenOf(connection.clients)).toBe(next.access);
+      const bodies = mock.calls("session").map((r) => r.body as Record<string, unknown>);
+      expect(bodies).toHaveLength(3);
+      expect(bodies[0]).toMatchObject({ id: "s1", scopes: ["proj", expect.any(String)] });
+      expect(bodies.slice(1).every((body) => !("scopes" in body))).toBe(true);
+      // The directives still name the scopes after a reconnect
+      expect(runtime.scopes).toEqual(bodies[0]?.scopes);
     },
   );
 
   it(
-    "falls back to the root API key when the grant is dead at startup",
+    "a key that can't add scopes still saves the session, warns once, and stops sending scopes",
     { timeout: TIMEOUT },
     async () => {
-      const dead = makeGrant({ accessExpiresAt: nowS() - 10 });
-      writeConfig(oauthConfig(dead, { apiKey: SHARED_KEY }));
-      const auth = authServer(() =>
-        Response.json({ error: "invalid_grant", error_description: "revoked" }, { status: 400 }),
-      );
-      const { runtime } = makeRuntime(auth.fetchImpl);
-
-      const connection = await start(runtime);
-
+      writeConfig(keyConfig());
+      mock.fail("session", {
+        status: 401,
+        detail: "Scope membership requires a workspace-level key",
+        times: 1,
+      });
+      const notify = vi.fn();
+      const ctx = {
+        ...fakeCtx(),
+        ui: { setStatus: () => {}, notify, theme: {} },
+      } as unknown as ExtensionContext;
+      const { runtime } = makeRuntime();
+      runtime.start(ctx, { newSession: true });
+      const connection = await runtime.connect();
       expect(connection).toBeDefined();
       expect(runtime.phase).toBe("connected");
-      expect(runtime.credential).toEqual({ source: "shared-key", token: SHARED_KEY });
-      expect(isGrantDead(dead)).toBe(true);
-      expect(auth.tokenCalls).toHaveLength(1);
 
-      // Later calls keep using the key without retrying the dead grant
-      await runtime.call((c) => c.userPeer.getCard());
-      expect(auth.tokenCalls).toHaveLength(1);
-      expect(new Set(mock.requests.map((r) => r.headers.authorization))).toEqual(
-        new Set([`Bearer ${SHARED_KEY}`]),
+      // A later new pi session in the same process doesn't try scopes again
+      runtime.start(ctx, { newSession: true });
+      await runtime.connect();
+
+      const bodies = mock.calls("session").map((r) => r.body as Record<string, unknown>);
+      expect(bodies).toHaveLength(3);
+      expect(bodies[0]).toHaveProperty("scopes");
+      expect(bodies.slice(1).every((body) => !("scopes" in body))).toBe(true);
+      const warned = notify.mock.calls.filter(([text]) =>
+        String(text).includes(SCOPES_DENIED_NOTICE),
       );
+      expect(warned).toHaveLength(1);
+      expect(runtime.settings.warnings).toContain(SCOPES_DENIED_NOTICE);
     },
   );
 });
 
-describe("restart while work is in flight", () => {
-  it("/honcho off during a slow connect leaves the runtime off", { timeout: TIMEOUT }, async () => {
-    writeConfig(keyConfig());
-    mock.fail("workspace", { delayMs: 300, times: 1 });
-    const { runtime, pi } = makeRuntime();
-    const first = start(runtime);
-    await mock.waitFor((log) => log.some((r) => r.route === "workspace"));
-
-    setEnabled(false, configPath);
-    await runtime.restart();
-    expect(runtime.phase).toBe("off");
-
-    // The stale attempt finishes on the network but installs nothing
-    expect(await first).toBeUndefined();
-    expect(mock.calls("session")).toHaveLength(1);
-    expect(runtime.phase).toBe("off");
-    expect(runtime.connection).toBeUndefined();
-    expect(runtime.footer.current).toEqual({ kind: "off" });
-    expect(pi.honchoTools()).toEqual([]);
+describe("resumed sessions new to Honcho", () => {
+  const honcho = (sessions: Record<string, number>, fail = false) => ({
+    sessions: vi.fn(async ({ filters }: { filters: { id: string } }) => {
+      if (fail) {
+        throw Object.assign(new Error("JWT not permissioned for this resource"), { status: 401 });
+      }
+      const count = sessions[filters.id];
+      return {
+        items:
+          count === undefined
+            ? []
+            : [{ messages: async () => ({ items: Array.from({ length: Math.min(count, 1) }) }) }],
+      };
+    }),
   });
+
+  it("a session Honcho doesn't have, or one with no messages, gets scopes; one with messages doesn't", async () => {
+    const h = honcho({ empty: 0, used: 3 }) as never;
+    expect(await isNewToHoncho(h, "missing")).toBe(true);
+    expect(await isNewToHoncho(h, "empty")).toBe(true);
+    expect(await isNewToHoncho(h, "used")).toBe(false);
+  });
+
+  it("a key that can't list sessions means don't attach", async () => {
+    expect(await isNewToHoncho(honcho({}, true) as never, "missing")).toBe(false);
+  });
+});
+
+describe("signed out on the honcho CLI's sign-in", () => {
+  it(
+    "says pi keeps its own sign-in now and to run /honcho login once",
+    { timeout: TIMEOUT },
+    async () => {
+      writeConfig({
+        oauth: {
+          accessToken: "cli-access",
+          refreshToken: "cli-refresh",
+          accessExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+          clientId: "honcho-cli",
+          scope: "write",
+        },
+        ...signedOutConfig(),
+      });
+      const notify = vi.fn();
+      const ctx = {
+        ...fakeCtx(),
+        ui: { setStatus: () => {}, notify, theme: {} },
+      } as unknown as ExtensionContext;
+      const { runtime } = makeRuntime();
+      runtime.start(ctx, { newSession: true });
+      await runtime.connect();
+      await runtime.restart();
+      expect(runtime.phase).toBe("signed-out");
+      expect(runtime.describeUnavailable()).toBe(CLI_SIGN_IN_NOTICE);
+      expect(runtime.settings.warnings).toContain(CLI_SIGN_IN_NOTICE);
+      const told = notify.mock.calls.filter(([text]) => String(text).includes(CLI_SIGN_IN_NOTICE));
+      expect(told).toHaveLength(1);
+    },
+  );
+
+  it("a plain signed-out user still gets the usual message", { timeout: TIMEOUT }, async () => {
+    writeConfig(signedOutConfig());
+    const { runtime } = makeRuntime();
+    await start(runtime, { newSession: true });
+    expect(runtime.phase).toBe("signed-out");
+    expect(runtime.describeUnavailable()).toBe("Not signed in to Honcho. Run /honcho login.");
+  });
+});
+
+describe("restart while work is in flight", () => {
+  it(
+    "signing out during a slow connect leaves the runtime signed out",
+    { timeout: TIMEOUT },
+    async () => {
+      writeConfig(keyConfig());
+      mock.fail("workspace", { delayMs: 300, times: 1 });
+      const { runtime, pi } = makeRuntime();
+      const first = start(runtime);
+      await mock.waitFor((log) => log.some((r) => r.route === "workspace"));
+
+      writeConfig(signedOutConfig());
+      await runtime.restart();
+      expect(runtime.phase).toBe("signed-out");
+
+      // The stale attempt finishes on the network but installs nothing
+      expect(await first).toBeUndefined();
+      expect(mock.calls("session")).toHaveLength(1);
+      expect(runtime.phase).toBe("signed-out");
+      expect(runtime.connection).toBeUndefined();
+      expect(runtime.footer.current).toEqual({ kind: "signed-out" });
+      expect(pi.honchoTools()).toEqual([]);
+    },
+  );
 
   it(
     "a workspace change during a slow connect ends on the new workspace",
@@ -346,44 +332,48 @@ describe("restart while work is in flight", () => {
     },
   );
 
-  it("a stale connect failure leaves the runtime off", { timeout: TIMEOUT }, async () => {
+  it("a stale connect failure leaves the runtime signed out", { timeout: TIMEOUT }, async () => {
     writeConfig(keyConfig());
     mock.fail("workspace", { status: 500, delayMs: 150, times: 2 });
     const { runtime } = makeRuntime();
     const first = start(runtime);
     await mock.waitFor((log) => log.some((r) => r.route === "workspace"));
 
-    setEnabled(false, configPath);
+    writeConfig(signedOutConfig());
     await runtime.restart();
 
     expect(await first).toBeUndefined();
     expect(mock.calls("workspace")).toHaveLength(2);
-    expect(runtime.phase).toBe("off");
+    expect(runtime.phase).toBe("signed-out");
     expect(runtime.lastError).toBeUndefined();
     expect(reconnectTimer(runtime)).toBeUndefined();
   });
 
-  it("a stale call() failure cannot turn off into unreachable", { timeout: TIMEOUT }, async () => {
-    writeConfig(keyConfig());
-    const { runtime, pi } = makeRuntime();
-    await start(runtime);
-    await runtime.startupReady(2_000);
-    const cards = mock.calls("card").length;
-    mock.fail("card", { status: 503, delayMs: 100, times: 2 });
-    const call = runtime.call((c) => c.userPeer.getCard()).catch((error: unknown) => error);
-    await mock.waitFor((log) => log.filter((r) => r.route === "card").length > cards);
+  it(
+    "a stale call() failure cannot turn signed-out into unreachable",
+    { timeout: TIMEOUT },
+    async () => {
+      writeConfig(keyConfig());
+      const { runtime, pi } = makeRuntime();
+      await start(runtime);
+      await runtime.startupReady(2_000);
+      const cards = mock.calls("card").length;
+      mock.fail("card", { status: 503, delayMs: 100, times: 2 });
+      const call = runtime.call((c) => c.userPeer.getCard()).catch((error: unknown) => error);
+      await mock.waitFor((log) => log.filter((r) => r.route === "card").length > cards);
 
-    setEnabled(false, configPath);
-    await runtime.restart();
+      writeConfig(signedOutConfig());
+      await runtime.restart();
 
-    expect(await call).toBeInstanceOf(ServerError);
-    expect(runtime.phase).toBe("off");
-    expect(reconnectTimer(runtime)).toBeUndefined();
-    expect(pi.honchoTools()).toEqual([]);
-  });
+      expect(await call).toBeInstanceOf(ServerError);
+      expect(runtime.phase).toBe("signed-out");
+      expect(reconnectTimer(runtime)).toBeUndefined();
+      expect(pi.honchoTools()).toEqual([]);
+    },
+  );
 
   it(
-    "a stale call() success cannot turn off back into connected",
+    "a stale call() success cannot turn signed-out back into connected",
     { timeout: TIMEOUT },
     async () => {
       writeConfig(keyConfig());
@@ -396,26 +386,19 @@ describe("restart while work is in flight", () => {
       const call = runtime.call((c) => c.userPeer.getCard());
       await mock.waitFor((log) => log.filter((r) => r.route === "card").length > cards);
 
-      setEnabled(false, configPath);
+      writeConfig(signedOutConfig());
       await runtime.restart();
 
       expect(await call).toEqual(["Name: Ada"]);
-      expect(runtime.phase).toBe("off");
+      expect(runtime.phase).toBe("signed-out");
       expect(runtime.connection).toBeUndefined();
     },
   );
 
   it(
-    "connect() and call() stay off the network when off or signed out",
+    "connect() and call() stay off the network when signed out",
     { timeout: TIMEOUT },
     async () => {
-      writeConfig(keyConfig({ enabled: false }));
-      const off = makeRuntime().runtime;
-      expect(await start(off)).toBeUndefined();
-      expect(off.phase).toBe("off");
-      expect(await off.connect()).toBeUndefined();
-      await expect(off.call((c) => c.userPeer.getCard())).rejects.toThrow(OFF);
-
       writeConfig(signedOutConfig());
       const signedOut = makeRuntime().runtime;
       expect(await start(signedOut)).toBeUndefined();
@@ -436,12 +419,12 @@ describe("restart while work is in flight", () => {
       expect(await start(runtime)).toBeUndefined();
       expect(runtime.phase).toBe("signed-out");
 
-      writeConfig(oauthConfig(makeGrant()));
+      writeConfig(keyConfig());
       const connection = await runtime.restart();
 
-      expect(connection?.sessionName).toBeTruthy();
+      expect(connection?.sessionName).toBe("s1");
       expect(runtime.phase).toBe("connected");
-      expect(runtime.credential?.source).toBe("oauth");
+      expect(runtime.credential?.source).toBe("apiKey");
     },
   );
 });
@@ -549,46 +532,6 @@ describe("transient connect failures", () => {
 });
 
 describe("call() against credential changes", () => {
-  it(
-    "retries with a token a concurrent call already swapped in, without refreshing",
-    { timeout: TIMEOUT },
-    async () => {
-      const first = makeGrant();
-      writeConfig(oauthConfig(first));
-      const auth = authServer(() => tokenResponse(`hch-at-${uid()}`, `hch-rt-${uid()}`));
-      const { runtime } = makeRuntime(auth.fetchImpl);
-      await start(runtime);
-      await runtime.startupReady(2_000);
-
-      // Sent with the first token, rejected only after another process rotated the pair
-      const gate = deferred<undefined>();
-      let attempts = 0;
-      const slow = runtime.call(async (c) => {
-        attempts += 1;
-        if (attempts === 1) {
-          await gate.promise;
-          throw new AuthenticationError("Invalid or expired access token");
-        }
-        return tokenOf(c.clients);
-      });
-      await vi.waitFor(() => expect(attempts).toBe(1));
-
-      const rotated = makeGrant();
-      writeConfig(oauthConfig(rotated));
-      await runtime.call((c) => c.userPeer.getCard());
-      expect(mock.calls("card").at(-1)?.headers.authorization).toBe(
-        `Bearer ${rotated.accessToken}`,
-      );
-
-      gate.resolve(undefined);
-      expect(await slow).toBe(rotated.accessToken);
-      expect(attempts).toBe(2);
-      expect(auth.tokenCalls).toEqual([]);
-      expect(readConfig().oauth).toEqual({ ...rotated });
-      expect(runtime.phase).toBe("connected");
-    },
-  );
-
   it("goes signed-out when another terminal removed the key", { timeout: TIMEOUT }, async () => {
     writeConfig(keyConfig());
     const { runtime, pi } = makeRuntime();
@@ -609,98 +552,4 @@ describe("call() against credential changes", () => {
     await expect(runtime.call((c) => c.userPeer.getCard())).rejects.toThrow(SIGNED_OUT);
     expect(mock.requests).toHaveLength(sent);
   });
-});
-
-describe("refresh against concurrent sign-in and sign-out", () => {
-  const store = (fetchImpl: Fetch) => new CredentialStore({ path: configPath, env: {}, fetchImpl });
-
-  it(
-    "keeps a grant from a sign-in that landed during the exchange",
-    { timeout: TIMEOUT },
-    async () => {
-      const old = makeGrant({ accessExpiresAt: nowS() - 5 });
-      const signedIn = makeGrant();
-      const rotated = { access: `hch-at-${uid()}`, refresh: `hch-rt-${uid()}` };
-      writeConfig({ oauth: { ...old } });
-      // The honcho CLI writes its new grant without taking pi's lock
-      const auth = authServer(() => {
-        writeConfig({ oauth: { ...signedIn } });
-        return tokenResponse(rotated.access, rotated.refresh);
-      });
-
-      const credential = await store(auth.fetchImpl).fresh(mock.baseUrl);
-
-      expect(auth.tokenCalls).toHaveLength(1);
-      expect(credential).toMatchObject({ source: "oauth", token: signedIn.accessToken });
-      expect(readConfig().oauth).toEqual({ ...signedIn });
-      expect(JSON.stringify(readConfig())).not.toContain(rotated.refresh);
-    },
-  );
-
-  it(
-    "does not write a grant back after a sign-out during the exchange",
-    { timeout: TIMEOUT },
-    async () => {
-      const old = makeGrant({ accessExpiresAt: nowS() - 5 });
-      const rotated = { access: `hch-at-${uid()}`, refresh: `hch-rt-${uid()}` };
-      writeConfig({ oauth: { ...old } });
-      const auth = authServer(() => {
-        writeConfig({ peerName: "user" });
-        return tokenResponse(rotated.access, rotated.refresh);
-      });
-
-      await expect(store(auth.fetchImpl).fresh(mock.baseUrl)).rejects.toBeInstanceOf(
-        SignInExpiredError,
-      );
-      expect(readConfig()).toEqual({ peerName: "user" });
-    },
-  );
-
-  it(
-    "yields to a root key left behind by a sign-out during the exchange",
-    { timeout: TIMEOUT },
-    async () => {
-      const old = makeGrant({ accessExpiresAt: nowS() - 5 });
-      const rotated = { access: `hch-at-${uid()}`, refresh: `hch-rt-${uid()}` };
-      writeConfig({ apiKey: SHARED_KEY, oauth: { ...old } });
-      const auth = authServer(() => {
-        writeConfig({ apiKey: SHARED_KEY });
-        return tokenResponse(rotated.access, rotated.refresh);
-      });
-
-      expect(await store(auth.fetchImpl).fresh(mock.baseUrl)).toEqual({
-        source: "shared-key",
-        token: SHARED_KEY,
-      });
-      expect(readConfig()).toEqual({ apiKey: SHARED_KEY });
-    },
-  );
-
-  it(
-    "removeGrant waits for an in-flight refresh and removes what it wrote",
-    { timeout: TIMEOUT },
-    async () => {
-      const old = makeGrant({ accessExpiresAt: nowS() - 5 });
-      const rotated = { access: `hch-at-${uid()}`, refresh: `hch-rt-${uid()}` };
-      writeConfig({ oauth: { ...old } });
-      const exchange = deferred<Response>();
-      const auth = authServer(() => exchange.promise);
-      const credentials = store(auth.fetchImpl);
-
-      const refreshing = credentials.fresh(mock.baseUrl);
-      await vi.waitFor(() => expect(auth.tokenCalls).toHaveLength(1));
-      const removing = credentials.removeGrant(mock.baseUrl);
-      // The lock is polled every 100ms; logout must not revoke while the refresh holds it
-      await nap(250);
-      expect(auth.revokeCalls).toEqual([]);
-      expect(readConfig().oauth).toMatchObject({ refreshToken: old.refreshToken });
-
-      exchange.resolve(tokenResponse(rotated.access, rotated.refresh));
-      expect(await refreshing).toMatchObject({ source: "oauth", token: rotated.access });
-      await removing;
-
-      expect(auth.revokeCalls).toEqual([expect.objectContaining({ token: rotated.refresh })]);
-      expect(readConfig()).not.toHaveProperty("oauth");
-    },
-  );
 });

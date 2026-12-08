@@ -5,12 +5,17 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
-  rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
-import { configPath } from "@honcho-ai/harness-plugin-core";
+import { dirname } from "node:path";
+import {
+  CONFIG_SCHEMA_VERSION,
+  DEFAULT_BASE_URL,
+  configPath,
+  effectiveBlock,
+  normalizeBaseUrl,
+  piHonchoReader,
+} from "@honcho-ai/harness-plugin-core";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export interface JsonObject {
@@ -94,13 +99,47 @@ export const writeConfigAtomic = (data: JsonObject, configFile = getConfigPath()
   }
 };
 
-/** Read-modify-write against a fresh read; refuses to write over a file that does not parse. */
-export const updateConfig = (
-  mutate: (config: JsonObject) => void,
+/** Newer than the schema this plugin understands; such a file is read but never written. */
+const isNewer = (config: JsonObject): boolean =>
+  typeof config.schemaVersion === "number" && config.schemaVersion > CONFIG_SCHEMA_VERSION;
+
+/**
+ * Merges `patch` into `hosts.pi` against a fresh read, like core's `saveHost` but synchronous
+ * for the settings view; `undefined` removes a key. Touches nothing outside pi's block. A block
+ * not migrated yet starts from what 1.0.1 read, and a patch that moves the block to another
+ * server drops its key unless it sets one.
+ */
+export const updateHost = (
+  patch: Record<string, Json | undefined>,
   path = getConfigPath(),
 ): JsonObject => {
   const config = readConfigStrict(path);
-  mutate(config);
+  if (isNewer(config)) {
+    throw new Error(`${displayPath(path)} was written by a newer Honcho plugin; update pi-honcho.`);
+  }
+  if (!isObject(config.hosts)) {
+    config.hosts = {};
+  }
+  const hosts = config.hosts as JsonObject;
+  const block = effectiveBlock(config, HOST, piHonchoReader) as JsonObject;
+  hosts[HOST] = block;
+  const server = (url: Json | undefined) =>
+    normalizeBaseUrl(typeof url === "string" ? url : DEFAULT_BASE_URL);
+  if (
+    "baseUrl" in patch &&
+    !("apiKey" in patch) &&
+    server(patch.baseUrl) !== server(block.baseUrl)
+  ) {
+    delete block.apiKey;
+  }
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) {
+      delete block[key];
+    } else {
+      block[key] = value;
+    }
+  }
+  block.schemaVersion = CONFIG_SCHEMA_VERSION;
   writeConfigAtomic(config, path);
   return config;
 };
@@ -112,93 +151,4 @@ export const hostBlock = (config: JsonObject): JsonObject => {
   }
   const block = hosts[HOST];
   return isObject(block) ? block : {};
-};
-
-/** Returns `hosts.pi`, creating it (and `hosts`) when absent. */
-export const ensureHostBlock = (config: JsonObject): JsonObject => {
-  if (!isObject(config.hosts)) {
-    config.hosts = {};
-  }
-  const hosts = config.hosts as JsonObject;
-  if (!isObject(hosts[HOST])) {
-    hosts[HOST] = {};
-  }
-  return hosts[HOST] as JsonObject;
-};
-
-/** Sets `obj[a][b]...` creating intermediate objects; `undefined` deletes the leaf. */
-export const setPath = (obj: JsonObject, path: string[], value: Json | undefined): void => {
-  let cursor = obj;
-  for (const key of path.slice(0, -1)) {
-    if (!isObject(cursor[key])) {
-      // Deleting under a missing parent must not create empty blocks
-      if (value === undefined) {
-        return;
-      }
-      cursor[key] = {};
-    }
-    cursor = cursor[key] as JsonObject;
-  }
-  const leaf = path.at(-1);
-  if (leaf === undefined) {
-    return;
-  }
-  if (value === undefined) {
-    delete cursor[leaf];
-  } else {
-    cursor[leaf] = value;
-  }
-};
-
-export const getPath = (obj: JsonObject, path: string[]): Json | undefined => {
-  let cursor: Json | undefined = obj;
-  for (const key of path) {
-    if (!isObject(cursor)) {
-      return undefined;
-    }
-    cursor = cursor[key];
-  }
-  return cursor;
-};
-
-const LOCK_STALE_MS = 20_000;
-const LOCK_WAIT_MS = 25_000;
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-/** Cross-process mutex for token refresh, an atomic `mkdir` beside the config file. */
-export const withConfigLock = async <T>(
-  fn: () => Promise<T>,
-  path = getConfigPath(),
-): Promise<T> => {
-  const lock = join(dirname(path), ".pi-honcho.lock");
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const giveUp = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
-    try {
-      mkdirSync(lock);
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-        throw error;
-      }
-      try {
-        if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) {
-          rmSync(lock, { recursive: true, force: true });
-          continue;
-        }
-      } catch {
-        continue;
-      }
-      if (Date.now() > giveUp) {
-        throw new Error("timed out waiting for the Honcho config lock");
-      }
-      await sleep(100);
-    }
-  }
-  try {
-    return await fn();
-  } finally {
-    rmSync(lock, { recursive: true, force: true });
-  }
 };

@@ -5,7 +5,6 @@ export const SPINNER = ["◐", "◓", "◑", "◒"];
 export const FRAME_MS = 120;
 
 export type FooterState =
-  | { kind: "off" }
   | { kind: "signed-out" }
   | { kind: "connecting" }
   | { kind: "signing-in" }
@@ -52,8 +51,6 @@ export const renderFooter = (
       return `${theme.fg("error", "▲")} ${label}${theme.fg("error", `  ${state.host} unreachable · memory paused, retrying`)}`;
     case "error":
       return `${theme.fg("error", "▲")} ${label}${theme.fg("error", `  ${state.message}`)}`;
-    case "off":
-      return dim("○ honcho  off · /honcho on");
   }
 };
 

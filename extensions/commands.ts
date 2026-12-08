@@ -1,7 +1,5 @@
 import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { ensureHostBlock, updateConfig } from "./config-file.js";
-import { errorMessage } from "./honcho.js";
 import type { HonchoRuntime } from "./runtime.js";
 import { openConfig } from "./ui/config.js";
 import { STATUS_ENTRY_TYPE } from "./ui/entries.js";
@@ -20,8 +18,6 @@ const SUBCOMMANDS: AutocompleteItem[] = [
   { value: "login key", label: "login key", description: "Paste an API key" },
   { value: "logout", label: "logout", description: "Clear the saved login" },
   { value: "config", label: "config", description: "Honcho settings" },
-  { value: "on", label: "on", description: "Turn Honcho on for pi" },
-  { value: "off", label: "off", description: "Turn Honcho off for pi" },
   { value: "status", label: "status", description: "Connection, memory and settings" },
 ];
 
@@ -32,35 +28,6 @@ const LOGIN_METHODS: Record<string, LoginMethod> = {
   key: "key",
   "api-key": "key",
   apikey: "key",
-};
-
-export const setEnabled = (enabled: boolean, path: string): void => {
-  updateConfig((config) => {
-    ensureHostBlock(config).enabled = enabled;
-  }, path);
-};
-
-const toggle = async (runtime: HonchoRuntime, ctx: ExtensionCommandContext, enabled: boolean) => {
-  try {
-    setEnabled(enabled, runtime.store.path);
-  } catch (error) {
-    ctx.ui.notify(`honcho: could not save the setting (${errorMessage(error)})`, "error");
-    return;
-  }
-  await runtime.restart();
-  if (!enabled) {
-    ctx.ui.notify("honcho: off for pi. Nothing is injected or saved until /honcho on.", "info");
-  } else if (runtime.settings.enabled) {
-    ctx.ui.notify(
-      runtime.active ? "honcho: on" : `honcho: on. ${runtime.describeUnavailable()}`,
-      "info",
-    );
-  } else {
-    ctx.ui.notify(
-      "honcho: still off because HONCHO_ENABLED=false is set in your environment.",
-      "warning",
-    );
-  }
 };
 
 const showStatus = async (runtime: HonchoRuntime, ctx: ExtensionCommandContext) => {
@@ -74,7 +41,7 @@ const showStatus = async (runtime: HonchoRuntime, ctx: ExtensionCommandContext) 
 
 export const registerCommands = (pi: ExtensionAPI, runtime: HonchoRuntime): void => {
   pi.registerCommand("honcho", {
-    description: "Honcho memory: status, login, logout, config, on, off",
+    description: "Honcho memory: status, login, logout, config",
     getArgumentCompletions: (prefix) => {
       const p = prefix.trim().toLowerCase();
       const matches = SUBCOMMANDS.filter((item) => item.value.startsWith(p));
@@ -106,15 +73,9 @@ export const registerCommands = (pi: ExtensionAPI, runtime: HonchoRuntime): void
         case "settings":
           await openConfig(ctx, runtime);
           return;
-        case "on":
-          await toggle(runtime, ctx, true);
-          return;
-        case "off":
-          await toggle(runtime, ctx, false);
-          return;
         default:
           ctx.ui.notify(
-            `honcho: unknown command "${sub}". Try /honcho, login, logout, config, on or off.`,
+            `honcho: unknown command "${sub}". Try /honcho, login, logout or config.`,
             "warning",
           );
       }

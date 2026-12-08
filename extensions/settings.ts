@@ -1,19 +1,15 @@
-import { normalizeBaseUrl, resolveConfig } from "@honcho-ai/harness-plugin-core";
-import type { RootConfig } from "@honcho-ai/harness-plugin-core";
-import { HOST, getPath, hostBlock, isObject } from "./config-file.js";
+import {
+  checkConfig,
+  normalizeBaseUrl,
+  piHonchoReader,
+  resolveConfig,
+} from "@honcho-ai/harness-plugin-core";
+import { HOST, hostBlock } from "./config-file.js";
 import type { Json, JsonObject } from "./config-file.js";
 
-export type SessionStrategy = "per-directory" | "git-branch" | "chat-instance";
-export type PerTurnMode = "chat" | "context" | "off";
 export type ReasoningLevel = "minimal" | "low" | "medium" | "high" | "max";
-export type SettingSource = "env" | "pi" | "shared" | "default";
+export type SettingSource = "env" | "pi" | "default";
 
-export const SESSION_STRATEGIES: readonly SessionStrategy[] = [
-  "per-directory",
-  "git-branch",
-  "chat-instance",
-];
-export const PER_TURN_MODES: readonly PerTurnMode[] = ["chat", "context", "off"];
 export const REASONING_LEVELS: readonly ReasoningLevel[] = [
   "minimal",
   "low",
@@ -23,45 +19,141 @@ export const REASONING_LEVELS: readonly ReasoningLevel[] = [
 ];
 
 export const DEFAULT_AI_PEER = "pi";
-export const DEFAULT_DIALECTIC_TEMPLATE =
-  "Return a compact, factual list of anything from the user's history (preferences, prior decisions, relevant past work) that would help with the following. Write in the third person as background notes; do not address the user, ask questions, or offer next steps. If nothing relevant exists, say so in one line. Relevant to: %{user_query}";
+export const DEFAULT_WORKSPACE = "pi";
+export const DEFAULT_REASONING: ReasoningLevel = "medium";
 export const TURN_BUDGET_MS = 30_000;
+export const TIMEOUT_MS = 30_000;
 
-export interface InjectionSettings {
-  sessionStart: { summary: boolean; peerCard: boolean };
-  perTurn: PerTurnMode;
-  reasoning: ReasoningLevel;
-  template: string;
-  maxConclusions: number;
-  searchTopK: number;
-  searchMaxDistance: number;
-  showSessionStart: boolean;
-  showPerTurn: boolean;
-}
+/** Keys earlier versions wrote to `hosts.pi` that nothing reads any more. */
+export const DEAD_HOST_KEYS = [
+  "enabled",
+  "sessionStrategy",
+  "sessions",
+  "saveMessages",
+  "timeoutMs",
+  "injection",
+  "tools",
+  "oauthClientId",
+  "logging",
+];
 
 export interface PiSettings {
-  enabled: boolean;
   baseUrl: string;
   workspace: string;
   peerName: string;
   aiPeer: string;
-  timeoutMs: number;
-  sessionStrategy: SessionStrategy;
-  saveMessages: boolean;
-  injection: InjectionSettings;
-  tools: { chat: boolean; search: boolean };
-  /** Where each overlay-editable value came from. */
+  /** Where each value came from: `HONCHO_*`, `hosts.pi`, or the default. */
   sources: {
-    enabled: SettingSource;
     baseUrl: SettingSource;
     workspace: SettingSource;
     peerName: SettingSource;
     aiPeer: SettingSource;
   };
   warnings: string[];
+  /** 1.0.x env names that supplied a value this start. */
+  legacyEnv: LegacyEnv[];
 }
 
 type Env = Record<string, string | undefined>;
+
+/** An env value read under a name pi-honcho 1.0.x used, with its current name. */
+export interface LegacyEnv {
+  /** The 1.0.x name that is set, e.g. `HONCHO_WORKSPACE_ID`. */
+  old: string;
+  /** The name to use instead, e.g. `HONCHO_WORKSPACE`. */
+  current: string;
+  /** The setting it supplies. */
+  field: "baseUrl" | "workspace";
+  /** The value it supplies, as pi uses it. */
+  value: string;
+}
+
+/** `HONCHO_ENDPOINT` from 1.0.x: `local` is a local Honcho; a URL is used without its `/v3`. */
+const legacyEndpoint = (raw: string): string | undefined =>
+  raw === "local"
+    ? "http://localhost:8000"
+    : /^https?:\/\//.test(raw)
+      ? raw.replace(/\/v3\/?$/, "")
+      : undefined;
+
+const envValue = (env: Env, name: string): string | undefined => env[name]?.trim() || undefined;
+
+/**
+ * Env names, resolved on every start with 1.0.1's precedence; nothing is written to the file, so
+ * a value a project's `.envrc` sets stays in that project.
+ * - server: `HONCHO_BASE_URL` → `HONCHO_URL` (the Honcho SDK's own name) → `HONCHO_ENDPOINT` (1.0.x)
+ * - workspace: `HONCHO_WORKSPACE` → `HONCHO_WORKSPACE_ID` (1.0.x)
+ * Returns the env as core reads it, and the 1.0.x names that supplied a value.
+ */
+export const withLegacyEnv = (env: Env): { env: Env; legacy: LegacyEnv[] } => {
+  const out: Env = { ...env };
+  const legacy: LegacyEnv[] = [];
+  if (!envValue(env, "HONCHO_BASE_URL")) {
+    const sdk = envValue(env, "HONCHO_URL");
+    const endpoint = envValue(env, "HONCHO_ENDPOINT");
+    const fromEndpoint = endpoint ? legacyEndpoint(endpoint) : undefined;
+    if (sdk) {
+      out.HONCHO_BASE_URL = sdk;
+    } else if (fromEndpoint) {
+      out.HONCHO_BASE_URL = fromEndpoint;
+      legacy.push({
+        old: "HONCHO_ENDPOINT",
+        current: "HONCHO_BASE_URL",
+        field: "baseUrl",
+        value: endpoint!,
+      });
+    }
+  }
+  const workspace = envValue(env, "HONCHO_WORKSPACE_ID");
+  if (!envValue(env, "HONCHO_WORKSPACE") && workspace) {
+    out.HONCHO_WORKSPACE = workspace;
+    legacy.push({
+      old: "HONCHO_WORKSPACE_ID",
+      current: "HONCHO_WORKSPACE",
+      field: "workspace",
+      value: workspace,
+    });
+  }
+  return { env: out, legacy };
+};
+
+/** The `config.legacy_env` line for one 1.0.x name in effect. */
+export const legacyEnvMessage = (l: LegacyEnv): string =>
+  `${l.old}=${l.value} is in effect; rename it to ${l.current}, or unset it and set ${l.field} in hosts.${HOST} to use one ${
+    l.field === "workspace" ? "workspace" : "server"
+  } everywhere`;
+
+/** Where a 1.0.x name supplied a value, for the status panel. */
+export const legacySourceNote = (l: LegacyEnv): string =>
+  `from ${l.old} — the new name is ${l.current}`;
+
+/** `HONCHO_ENABLED=false` turned pi-honcho off in 1.0.x; it is no longer read. */
+export const ENABLED_ENV_NOTICE =
+  "HONCHO_ENABLED=false is no longer read, so Honcho is on. To turn it off, disable the pi-honcho extension with `pi config` (or `pi config --local` for one project).";
+
+/** Shown once when the upgrade drops 1.0.x's `enabled: false`. */
+export const ENABLED_FILE_NOTICE =
+  "Honcho was turned off with `enabled: false`. That setting is gone in 1.1.0, so Honcho is on again. To keep it off, disable the pi-honcho extension with `pi config` (or `pi config --local` for one project).";
+
+const isFalse = (v: Json | undefined): boolean =>
+  v === false ||
+  (typeof v === "string" && ["false", "0", "no", "off"].includes(v.trim().toLowerCase()));
+const isSet = (v: Json | undefined): boolean => v !== undefined && v !== null && v !== "";
+
+/**
+ * 1.0.x was off: `hosts.pi.enabled` false, or, with no block value, a top-level `enabled` false
+ * (1.0.1 read both). Only meaningful before the migration marks the block.
+ */
+export const wasTurnedOff = (file: JsonObject): boolean => {
+  const pi = hostBlock(file);
+  if (pi.schemaVersion !== undefined) {
+    return false;
+  }
+  return isSet(pi.enabled) ? isFalse(pi.enabled) : isFalse(file.enabled);
+};
+
+export const envDisabledSet = (env: Env): boolean =>
+  env.HONCHO_ENABLED?.trim().toLowerCase() === "false";
 
 const ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
@@ -75,142 +167,43 @@ export const toHonchoId = (value: string): string =>
 const str = (value: Json | undefined): string | undefined =>
   typeof value === "string" && value.trim() ? value.trim() : undefined;
 
-const bool = (value: Json | undefined): boolean | undefined =>
-  typeof value === "boolean" ? value : undefined;
-
-const int = (value: Json | undefined, min: number, max: number): number | undefined => {
-  const n = typeof value === "string" ? Number(value) : value;
-  return typeof n === "number" && Number.isInteger(n) && n >= min && n <= max ? n : undefined;
-};
-
-const num = (value: Json | undefined, min: number, max: number): number | undefined => {
-  const n = typeof value === "string" ? Number(value) : value;
-  return typeof n === "number" && Number.isFinite(n) && n >= min && n <= max ? n : undefined;
-};
-
-const strings = (value: Json | undefined): string[] | undefined =>
-  Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : undefined;
-
-export const normalizeStrategy = (value: string | undefined): SessionStrategy | undefined => {
-  if (!value) {
-    return undefined;
-  }
-  if ((SESSION_STRATEGIES as readonly string[]).includes(value)) {
-    return value as SessionStrategy;
-  }
-  // V1 names
-  if (value === "repo" || value === "directory") {
-    return "per-directory";
-  }
-  return undefined;
-};
-
 export const normalizeReasoning = (value: string | undefined): ReasoningLevel | undefined =>
   value && (REASONING_LEVELS as readonly string[]).includes(value)
     ? (value as ReasoningLevel)
     : undefined;
 
-/** `perTurn` accepts claude-honcho's component list or a bare mode string. */
-export const parsePerTurn = (value: Json | undefined): PerTurnMode | undefined => {
-  if (typeof value === "string") {
-    if ((PER_TURN_MODES as readonly string[]).includes(value)) {
-      return value as PerTurnMode;
-    }
-    if (value === "dialectic") {
-      return "chat";
-    }
-    if (value === "userContext") {
-      return "context";
-    }
-    return undefined;
-  }
-  const list = strings(value);
-  if (!list) {
-    return undefined;
-  }
-  if (list.includes("dialectic")) {
-    return "chat";
-  }
-  if (list.includes("userContext") || list.includes("context")) {
-    return "context";
-  }
-  return "off";
-};
+/** `checkConfig` problems that touch pi: a newer file, or pi's peer split from another host's. */
+export const configWarnings = (file: JsonObject): string[] =>
+  checkConfig(file)
+    .filter(
+      (issue) =>
+        issue.path === "schemaVersion" ||
+        issue.path === `hosts.${HOST}` ||
+        (issue.path === "hosts" && new RegExp(`[(;,] ?${HOST}[,:]`).test(issue.message)),
+    )
+    .map((issue) => issue.message);
 
-export const perTurnToFile = (mode: PerTurnMode): string[] =>
-  mode === "chat" ? ["dialectic"] : mode === "context" ? ["userContext"] : [];
-
-/** V0 endpoint shapes that harness core does not migrate. */
-const legacyBaseUrl = (block: JsonObject): string | undefined => {
-  const { endpoint } = block;
-  if (typeof endpoint === "string" && endpoint.trim()) {
-    return endpoint.trim();
-  }
-  if (isObject(endpoint)) {
-    if (typeof endpoint.baseUrl === "string" && endpoint.baseUrl.trim()) {
-      return endpoint.baseUrl.trim();
-    }
-    if (endpoint.environment === "local") {
-      return "http://localhost:8000";
-    }
-  }
-  return undefined;
-};
-
-const hasBaseUrl = (block: JsonObject): boolean =>
-  Boolean(str(block.baseUrl) ?? str(block.environmentUrl) ?? legacyBaseUrl(block));
-
-export const resolveSettings = (file: JsonObject, env: Env = process.env): PiSettings => {
+/** Only `hosts.pi` and `HONCHO_*` are read; nothing at the top level. */
+export const resolveSettings = (file: JsonObject, rawEnv: Env = process.env): PiSettings => {
+  const { env, legacy } = withLegacyEnv(rawEnv);
   const pi = hostBlock(file);
-  const warnings: string[] = [];
+  const core = resolveConfig(file, {
+    host: HOST,
+    env,
+    defaults: { workspace: DEFAULT_WORKSPACE, aiPeer: DEFAULT_AI_PEER },
+    legacy: piHonchoReader,
+  });
+  const source = (envVar: string, key: string): SettingSource =>
+    env[envVar] ? "env" : str(pi[key]) ? "pi" : "default";
+  const warnings = [
+    ...configWarnings(file),
+    ...legacy.map(
+      (l) => `${l.field === "workspace" ? "Workspace" : "Server"} ${legacySourceNote(l)}`,
+    ),
+    ...(envDisabledSet(rawEnv) ? [ENABLED_ENV_NOTICE] : []),
+  ];
 
-  // Harness core resolves the six shared fields; v0 shapes it skips arrive via the overlay
-  const overlay: RootConfig = {};
-  const piLegacyUrl = str(pi.baseUrl) || str(pi.environmentUrl) ? undefined : legacyBaseUrl(pi);
-  const rootLegacyUrl =
-    str(file.baseUrl) || str(file.environmentUrl) ? undefined : legacyBaseUrl(file);
-  if (piLegacyUrl) {
-    overlay.baseUrl = piLegacyUrl;
-  } else if (rootLegacyUrl && !hasBaseUrl(pi)) {
-    overlay.baseUrl = rootLegacyUrl;
-  }
-  const core = resolveConfig(file, { host: HOST, env, overlay });
-  warnings.push(...core.warnings.filter((w) => !w.includes("shadows auth.apiKey")));
-
-  const envBaseUrl = env.HONCHO_BASE_URL || env.HONCHO_URL || env.HONCHO_ENDPOINT;
-  const envWorkspace = env.HONCHO_WORKSPACE || env.HONCHO_WORKSPACE_ID;
-  const sources: PiSettings["sources"] = {
-    enabled:
-      env.HONCHO_ENABLED === "false"
-        ? "env"
-        : bool(pi.enabled) !== undefined
-          ? "pi"
-          : bool(file.enabled) !== undefined
-            ? "shared"
-            : "default",
-    baseUrl: envBaseUrl ? "env" : hasBaseUrl(pi) ? "pi" : hasBaseUrl(file) ? "shared" : "default",
-    workspace: envWorkspace
-      ? "env"
-      : str(pi.workspace)
-        ? "pi"
-        : str(file.workspace)
-          ? "shared"
-          : "default",
-    peerName: env.HONCHO_PEER_NAME
-      ? "env"
-      : str(pi.peerName)
-        ? "pi"
-        : str(file.peerName)
-          ? "shared"
-          : "default",
-    aiPeer: env.HONCHO_AI_PEER ? "env" : str(pi.aiPeer) ? "pi" : "default",
-  };
-
-  const ids = {
-    workspace: core.workspace,
-    peerName: core.peerName,
-    aiPeer: env.HONCHO_AI_PEER || str(pi.aiPeer) || DEFAULT_AI_PEER,
-  };
+  const ids = { workspace: core.workspace, peerName: core.peerName, aiPeer: core.aiPeer };
   for (const [key, value] of Object.entries(ids)) {
     if (!ID_PATTERN.test(value)) {
       const fixed = toHonchoId(value);
@@ -219,47 +212,17 @@ export const resolveSettings = (file: JsonObject, env: Env = process.env): PiSet
     }
   }
 
-  const envStrategy = env.HONCHO_SESSION_STRATEGY;
-  const fileStrategy = str(pi.sessionStrategy);
-  const sessionStrategy =
-    normalizeStrategy(envStrategy) ?? normalizeStrategy(fileStrategy) ?? "per-directory";
-  for (const raw of [envStrategy, fileStrategy]) {
-    if (raw && !normalizeStrategy(raw)) {
-      warnings.push(`unknown sessionStrategy "${raw}"; using ${sessionStrategy}`);
-    }
-  }
-
-  const inj = isObject(pi.injection) ? pi.injection : {};
-  const startParts = strings(inj.sessionStart);
-  const show = strings(inj.showInChat);
-  const tools = isObject(pi.tools) ? pi.tools : {};
-
   return {
-    enabled: core.enabled,
     baseUrl: normalizeBaseUrl(core.baseUrl),
-    workspace: ids.workspace,
-    peerName: ids.peerName,
-    aiPeer: ids.aiPeer,
-    timeoutMs: core.timeoutMs,
-    sessionStrategy,
-    saveMessages: bool(pi.saveMessages) ?? bool(file.saveMessages) ?? true,
-    injection: {
-      sessionStart: {
-        summary: startParts ? startParts.includes("summary") : true,
-        peerCard: startParts ? startParts.includes("peerCard") : true,
-      },
-      perTurn: parsePerTurn(inj.perTurn) ?? "chat",
-      reasoning: normalizeReasoning(str(inj.dialecticReasoning)) ?? "medium",
-      template: str(inj.dialecticTemplate) ?? DEFAULT_DIALECTIC_TEMPLATE,
-      maxConclusions: int(inj.maxConclusions, 1, 100) ?? 15,
-      searchTopK: int(inj.searchTopK, 1, 100) ?? 10,
-      searchMaxDistance: num(inj.searchMaxDistance, 0, 1) ?? 0.6,
-      showSessionStart: show ? show.includes("sessionStart") : true,
-      showPerTurn: show ? show.includes("perTurn") : true,
+    ...ids,
+    sources: {
+      baseUrl: source("HONCHO_BASE_URL", "baseUrl"),
+      workspace: source("HONCHO_WORKSPACE", "workspace"),
+      peerName: source("HONCHO_PEER_NAME", "peerName"),
+      aiPeer: source("HONCHO_AI_PEER", "aiPeer"),
     },
-    tools: { chat: bool(tools.honcho_chat) ?? true, search: bool(tools.honcho_search) ?? true },
-    sources,
     warnings,
+    legacyEnv: legacy,
   };
 };
 
@@ -270,10 +233,4 @@ export const endpointLabel = (baseUrl: string): string => {
   } catch {
     return baseUrl;
   }
-};
-
-export const readPiKey = (file: JsonObject): string | undefined => {
-  const pi = hostBlock(file);
-  const nested = getPath(pi, ["auth", "apiKey"]);
-  return str(pi.apiKey) ?? (typeof nested === "string" ? str(nested) : undefined);
 };

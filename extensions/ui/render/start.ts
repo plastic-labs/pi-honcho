@@ -1,35 +1,25 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import type { StartEntryData } from "../../memory.js";
-import { formatAnswer } from "./turn.js";
-import { cardHeader, count, gutter, gutterWidth, hanging, relativeTime, words } from "./layout.js";
+import { cardHeader, count, gutter, gutterWidth, hanging, words } from "./layout.js";
 import type { RenderOptions } from "./layout.js";
 
-/** Collapsed detail, e.g. `session start · summary 310 words · peer card 14 facts · in system prompt`. */
+/** Collapsed detail, e.g. `session start · directives · peer card 14 facts · in system prompt`. */
 export const startDetail = (data: StartEntryData): string => {
-  const facts = data.peerCardSelected ? (data.peerCard ?? []).length : 0;
-  const summary = data.summarySelected ? data.summary : undefined;
-  if (!data.summarySelected && !data.peerCardSelected) {
-    return "session start · nothing injected";
-  }
-  if (!summary && !facts) {
-    return `session start · nothing stored yet for ${data.peer}`;
-  }
-  const parts = ["session start"];
-  if (data.summarySelected) {
-    parts.push(summary ? `summary ${count(summary.words, "word")}` : "no summary yet");
-  }
-  if (data.peerCardSelected) {
-    parts.push(facts ? `peer card ${count(facts, "fact")}` : "no peer card yet");
-  }
-  parts.push("in system prompt");
-  return parts.join(" · ");
+  const facts = (data.peerCard ?? []).length;
+  const card =
+    data.peerCard === null
+      ? "peer card unavailable"
+      : facts
+        ? `peer card ${count(facts, "fact")}`
+        : "no peer card yet";
+  return ["session start", "directives", card, "in system prompt"].join(" · ");
 };
 
 const peerCardLines = (data: StartEntryData, width: number, theme: Theme): string[] => {
   const facts = data.peerCard ?? [];
   const lines = [`${theme.bold("Peer card")}${theme.fg("dim", ` · ${data.peer}`)}`];
   if (!facts.length) {
-    return [...lines, theme.fg("dim", "no facts yet")];
+    return [...lines, theme.fg("dim", data.peerCard === null ? "unavailable" : "no facts yet")];
   }
   for (const fact of facts) {
     lines.push(...hanging(`${theme.fg("dim", "-")} `, words(fact), width));
@@ -37,22 +27,7 @@ const peerCardLines = (data: StartEntryData, width: number, theme: Theme): strin
   return lines;
 };
 
-const summaryLines = (
-  data: StartEntryData,
-  width: number,
-  theme: Theme,
-  now?: number,
-): string[] => {
-  const ago = relativeTime(data.summary?.createdAt, now);
-  const meta = [data.session, ago].filter(Boolean).join(" · ");
-  const heading = `${theme.bold("Session summary")}${theme.fg("dim", ` · ${meta}`)}`;
-  if (!data.summary) {
-    return [heading, theme.fg("dim", "no summary yet for this session")];
-  }
-  return [heading, ...formatAnswer(data.summary.text, width, theme)];
-};
-
-/** The `honcho-start` entry: one line collapsed, peer card and summary under a gutter when expanded. */
+/** The `honcho-start` entry: one line collapsed, session, scopes and peer card when expanded. */
 export const formatStartEntry = (
   data: StartEntryData,
   expanded: boolean,
@@ -66,19 +41,11 @@ export const formatStartEntry = (
     return [header];
   }
   const inner = gutterWidth(width, pad);
-  const sections: string[][] = [];
-  if (data.peerCardSelected) {
-    sections.push(peerCardLines(data, inner, theme));
-  }
-  if (data.summarySelected) {
-    sections.push(summaryLines(data, inner, theme, opts.now));
-  }
-  const body: string[] = [];
-  for (const section of sections) {
-    if (body.length) {
-      body.push("");
-    }
-    body.push(...section);
-  }
+  const scopes = data.scopes?.length ? ` · scopes ${data.scopes.join(", ")}` : "";
+  const body = [
+    `${theme.bold("Session")}${theme.fg("dim", ` · ${data.session}${scopes}`)}`,
+    "",
+    ...peerCardLines(data, inner, theme),
+  ];
   return [header, ...gutter(body, theme, pad)];
 };

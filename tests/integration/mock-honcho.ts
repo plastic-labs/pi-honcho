@@ -11,6 +11,7 @@ export type RouteName =
   | "card"
   | "summaries"
   | "chat"
+  | "workspace.chat"
   | "context"
   | "messages"
   | "conclusions.list"
@@ -118,6 +119,7 @@ const ROUTES: Route[] = [
   route("card", "GET", "/v3/workspaces/:workspace/peers/:peer/card"),
   route("summaries", "GET", "/v3/workspaces/:workspace/sessions/:session/summaries"),
   route("chat", "POST", "/v3/workspaces/:workspace/peers/:peer/chat"),
+  route("workspace.chat", "POST", "/v3/workspaces/:workspace/chat"),
   route("context", "GET", "/v3/workspaces/:workspace/peers/:peer/context"),
   route("messages", "POST", "/v3/workspaces/:workspace/sessions/:session/messages"),
   route("conclusions.list", "POST", "/v3/workspaces/:workspace/conclusions/list"),
@@ -354,7 +356,8 @@ export class MockHoncho {
           short_summary: summaryJson(this.data.shortSummary, "short"),
           long_summary: summaryJson(this.data.longSummary, "long"),
         };
-      case "chat": {
+      case "chat":
+      case "workspace.chat": {
         const answer =
           typeof this.data.chatAnswer === "function"
             ? this.data.chatAnswer(body)

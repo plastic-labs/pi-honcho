@@ -20,7 +20,7 @@ const HINT_GAP = "  ";
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
-/** Survives closing the overlay for the template editor, so it reopens on the same row. */
+/** Where the cursor sits; kept by the caller across renders. */
 export interface ViewState {
   selected: number;
   scroll: number;
@@ -277,7 +277,7 @@ export class ConfigOverlay implements Component, Focusable {
     const border = t.fg("borderAccent", "─".repeat(width));
 
     const head = [border, frame(spread(t.bold("Honcho settings"), this.keyHints(), inner))];
-    const saved = `Saved to ${displayPath(this.model.path)}. "shared" applies to every harness, "pi only" to pi.`;
+    const saved = `Saved to hosts.pi in ${displayPath(this.model.path)}. Other Honcho tools keep their own settings.`;
     for (const line of wrapTextWithAnsi(t.fg("dim", saved), inner)) {
       head.push(frame(line));
     }

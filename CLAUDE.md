@@ -24,7 +24,7 @@ To run a checkout without the user's installed extensions or their real config: 
 - `runtime.ts`: `HonchoRuntime` covers the connection state machine, the phase-to-footer mapping, `call()` (token refresh plus one retry after a 401) and tool activation.
 - `settings.ts` resolves config through `@honcho-ai/harness-plugin-core`. `config-file.ts` handles atomic reads and writes and the refresh lock.
 - `auth/oauth.ts` holds the flows (discovery, PKCE loopback, device code, refresh, revoke, client choice). `auth/credentials.ts` holds precedence, refresh rotation and grant storage.
-- `memory.ts` builds the session-start section and does per-turn recall. `capture.ts` turns run messages into Honcho messages. `session-name.ts` matches the Claude Code plugin's naming.
+- `memory.ts` builds the session-start section (directives and peer card) and does the per-prompt dialectic recall. `capture.ts` turns run messages into Honcho messages. `session-name.ts` matches the Claude Code plugin's naming.
 - `ui/`: the footer (`status.ts`), renderers (`render/`, pure formatters), login screens (`login/`), the settings view (`config/`) and the status panel.
 - `tools/`: `honcho_chat` and `honcho_search`, with their renderers.
 
@@ -43,19 +43,21 @@ To run a checkout without the user's installed extensions or their real config: 
 
 **Config (`~/.honcho/config.json`, shared with the Claude Code plugin, Hermes and the honcho CLI)**
 
-- Keep the v0 shape and never write `schemaVersion`. Harness core stops migrating root `apiKey`/`environmentUrl`/`oauth` once it is ≥1, and other tools read those keys directly.
-- Pi-only settings go under `hosts.pi`. Shared settings stay at root under the names the other tools read: `peerName`, `environmentUrl` plus `endpoint.baseUrl`, and `oauth`.
-- Write only through `updateConfig` (atomic, mode 0600, through symlinks). Never write after a parse failure. Preserve unknown keys, including inside `hosts.pi`.
-- Credential precedence is `HONCHO_API_KEY` > `hosts.pi.apiKey` > root `oauth` matching the endpoint > root `apiKey`. Logout never removes a root `apiKey`.
+- pi's settings live only in `hosts.pi` (`apiKey` or `oauth`, `peerName`, `workspace`, `aiPeer`, `baseUrl`). Never write the top level; it belongs to the other tools.
+- On the first start, `migrateHost` with core's `piHonchoReader` copies what 1.0.x used into `hosts.pi` once and drops `DEAD_HOST_KEYS`. Core writes `schemaVersion` to mark the block; don't write it yourself.
+- `hosts.pi` writes go through core's `saveHost`/`saveGrant` (locked, atomic, mode 0600) or `updateHost`. Never write after a parse failure. Preserve unknown keys.
+- Credential precedence is `HONCHO_API_KEY` > a live `hosts.pi.oauth` > `hosts.pi.apiKey`. The CLI's top-level grant and key are never used.
+- Old env names (`HONCHO_ENDPOINT`, `HONCHO_WORKSPACE_ID`) are read at runtime with 1.0.1's precedence and never written to the file; `HONCHO_URL` is the SDK's own name. Turning pi-honcho off is `pi config`'s job: `enabled` and `HONCHO_ENABLED` are gone.
+- Scopes are attached when a session is new to Honcho and are best effort: a key that can't join scopes saves the session without them.
 
 **OAuth**
 
-- The grant lives at root `oauth` in honcho-cli's shape (`accessToken`, `refreshToken`, `accessExpiresAt` in epoch seconds, `clientId`, `scope`, `host`), so the CLI and pi share it.
-- Refresh tokens rotate on every use. Replaying a superseded one more than 60s later revokes the whole grant. Refresh only under `withConfigLock`, re-read the file inside the lock, persist before use, and don't write back if the stored grant changed during the exchange.
-- Client choice: `honcho-pi` if the server knows it. Otherwise browser falls back to dynamic registration (the id is kept in `hosts.pi.oauthClientId`) and device falls back to `honcho-cli`. The token-endpoint probe in `clientSupports` sends no code and has no side effects.
+- pi's grant lives in `hosts.pi.oauth` (`accessToken`, `refreshToken`, `accessExpiresAt` in epoch seconds, `clientId`, `scope`). It isn't shared with the CLI; a user on the CLI's sign-in runs `/honcho login` once.
+- Refresh tokens rotate on every use. Replaying a superseded one more than 60s later revokes the whole grant. Refresh goes through core's `ensureFreshCredential`, under the config lock.
+- Client choice: `pi-honcho` if the server knows it. Otherwise browser falls back to dynamic registration (the id is kept in `pi-honcho-clients.json` beside the config, so it survives logout) and device falls back to `honcho-cli`. The token-endpoint probe in `clientSupports` sends no code and has no side effects.
 - Access tokens last 1h and device codes 10min. There is no identity endpoint, so "Signed in as" shows the local peer name.
 
-**Honcho SDK 2.5**
+**Honcho SDK 2.11**
 
 - A `Honcho` client caches a rejected first workspace call forever. After an auth failure at connect, build new clients; swapping the token isn't enough.
 - No method takes an `AbortSignal`. Race with `abortable()` / `withTimeout()` instead.
