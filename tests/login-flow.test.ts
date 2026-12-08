@@ -505,7 +505,7 @@ describe("runLogin", () => {
         pollForToken: vi.fn(async () => cliTokens),
       }),
     );
-    expect(store.saveGrant).toHaveBeenCalledWith(cliTokens);
+    expect(store.saveGrant).toHaveBeenCalledWith(cliTokens, "https://api.honcho.dev");
     expect(appendEntry).toHaveBeenCalledWith(
       LOGIN_ENTRY_TYPE,
       expect.objectContaining({

@@ -121,6 +121,26 @@ export const formatChatResult = (details: ChatDetails): string => {
   return lines.join("\n");
 };
 
+/** What the model hears when the key's level refuses `scope` or `workspace`. */
+export const KEY_LEVEL_NOTICE =
+  "`scope` and `workspace` need a workspace-level Honcho key, and this one is limited to a peer or session. Ask again without `scope` or `workspace` to search the user's own memory.";
+
+/**
+ * Honcho refused a scoped or workspace-wide question because of the key's level
+ * ("`scope` requires a workspace- or admin-level key", "JWT not permissioned for this
+ * resource"), not because the sign-in failed, so the runtime must not treat it as one.
+ */
+export const isKeyLevelDenied = (error: unknown): boolean => {
+  const status = (error as { status?: number } | null)?.status;
+  const message = error instanceof Error ? error.message : "";
+  return (
+    (status === 401 || status === 403) &&
+    /workspace- or admin-level|not permissioned/i.test(message)
+  );
+};
+
+const KEY_LEVEL_DENIED = Symbol("key-level-denied");
+
 /** Asks Honcho once: the user's own view by default, the workspace with `workspace: true`. */
 export const runChat = async (
   runtime: ToolRuntime,
@@ -155,16 +175,32 @@ export const runChat = async (
     const answer = await abortable(
       withTimeout(
         runtime.call(
-          (c) =>
-            q.workspace
+          async (c): Promise<string | null | typeof KEY_LEVEL_DENIED> => {
+            const ask = q.workspace
               ? c.clients.dialectic.chat(q.question, options)
-              : c.dialecticPeer.chat(q.question, options),
+              : c.dialecticPeer.chat(q.question, options);
+            if (!scope && !q.workspace) {
+              return ask;
+            }
+            // Caught here so the runtime doesn't read the key's level as a failed sign-in
+            try {
+              return await ask;
+            } catch (error) {
+              if (isKeyLevelDenied(error)) {
+                return KEY_LEVEL_DENIED;
+              }
+              throw error;
+            }
+          },
           { quiet: true },
         ),
         CHAT_TIMEOUT_MS,
       ),
       signal,
     );
+    if (answer === KEY_LEVEL_DENIED) {
+      throw new Error(KEY_LEVEL_NOTICE);
+    }
     const text = answer?.trim();
     q.words = text ? countWords(text) : 0;
     if (text) {

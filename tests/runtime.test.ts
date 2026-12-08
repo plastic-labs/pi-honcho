@@ -5,7 +5,12 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { ServerError } from "@honcho-ai/sdk";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { JsonObject } from "../extensions/config-file.js";
-import { HonchoRuntime, SCOPES_DENIED_NOTICE } from "../extensions/runtime.js";
+import {
+  CLI_SIGN_IN_NOTICE,
+  HonchoRuntime,
+  SCOPES_DENIED_NOTICE,
+  isNewToHoncho,
+} from "../extensions/runtime.js";
 import { MockHoncho } from "./integration/mock-honcho.js";
 
 const TIMEOUT = 5_000;
@@ -206,6 +211,75 @@ describe("session scopes", () => {
       expect(runtime.settings.warnings).toContain(SCOPES_DENIED_NOTICE);
     },
   );
+});
+
+describe("resumed sessions new to Honcho", () => {
+  const honcho = (sessions: Record<string, number>, fail = false) => ({
+    sessions: vi.fn(async ({ filters }: { filters: { id: string } }) => {
+      if (fail) {
+        throw Object.assign(new Error("JWT not permissioned for this resource"), { status: 401 });
+      }
+      const count = sessions[filters.id];
+      return {
+        items:
+          count === undefined
+            ? []
+            : [{ messages: async () => ({ items: Array.from({ length: Math.min(count, 1) }) }) }],
+      };
+    }),
+  });
+
+  it("a session Honcho doesn't have, or one with no messages, gets scopes; one with messages doesn't", async () => {
+    const h = honcho({ empty: 0, used: 3 }) as never;
+    expect(await isNewToHoncho(h, "missing")).toBe(true);
+    expect(await isNewToHoncho(h, "empty")).toBe(true);
+    expect(await isNewToHoncho(h, "used")).toBe(false);
+  });
+
+  it("a key that can't list sessions means don't attach", async () => {
+    expect(await isNewToHoncho(honcho({}, true) as never, "missing")).toBe(false);
+  });
+});
+
+describe("signed out on the honcho CLI's sign-in", () => {
+  it(
+    "says pi keeps its own sign-in now and to run /honcho login once",
+    { timeout: TIMEOUT },
+    async () => {
+      writeConfig({
+        oauth: {
+          accessToken: "cli-access",
+          refreshToken: "cli-refresh",
+          accessExpiresAt: Math.floor(Date.now() / 1000) + 3600,
+          clientId: "honcho-cli",
+          scope: "write",
+        },
+        ...signedOutConfig(),
+      });
+      const notify = vi.fn();
+      const ctx = {
+        ...fakeCtx(),
+        ui: { setStatus: () => {}, notify, theme: {} },
+      } as unknown as ExtensionContext;
+      const { runtime } = makeRuntime();
+      runtime.start(ctx, { newSession: true });
+      await runtime.connect();
+      await runtime.restart();
+      expect(runtime.phase).toBe("signed-out");
+      expect(runtime.describeUnavailable()).toBe(CLI_SIGN_IN_NOTICE);
+      expect(runtime.settings.warnings).toContain(CLI_SIGN_IN_NOTICE);
+      const told = notify.mock.calls.filter(([text]) => String(text).includes(CLI_SIGN_IN_NOTICE));
+      expect(told).toHaveLength(1);
+    },
+  );
+
+  it("a plain signed-out user still gets the usual message", { timeout: TIMEOUT }, async () => {
+    writeConfig(signedOutConfig());
+    const { runtime } = makeRuntime();
+    await start(runtime, { newSession: true });
+    expect(runtime.phase).toBe("signed-out");
+    expect(runtime.describeUnavailable()).toBe("Not signed in to Honcho. Run /honcho login.");
+  });
 });
 
 describe("restart while work is in flight", () => {

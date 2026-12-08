@@ -10,6 +10,10 @@ All notable changes to `@honcho-ai/pi-honcho` are documented in this file.
 - A sign-in through the honcho CLI's grant is no longer shared: pi asks you to sign in once and keeps its own grant in `hosts.pi`. Device sign-in uses pi's own client (`pi-honcho`) instead of falling back to the CLI's.
 - `HONCHO_WORKSPACE_ID` and `HONCHO_ENDPOINT` (`local` or a URL) still work, read on every start with 1.0.x's precedence and never written to the file, so a value a project's `.envrc` sets stays in that project. When one is in effect, the status panel names it and its new name (`HONCHO_WORKSPACE`, `HONCHO_BASE_URL`), and the log says to rename it or set the value in `hosts.pi`. `HONCHO_URL`, the Honcho SDK's own name, still sets the base URL.
 - `enabled` and `HONCHO_ENABLED` are gone: turn pi-honcho off with `pi config` (`pi config --local` for one project). If the upgrade finds `enabled: false`, pi says so once, since Honcho is on again; `HONCHO_ENABLED=false` gets the same notice in the status panel while it is set.
+- A resumed pi session that Honcho doesn't have yet, or that has no messages (a 1.0.x session after the upgrade, for example), joins the repo and host scopes too, not only a new pi session. A key that can't join scopes saves the session without them and says so once.
+- When pi is signed out but the file holds the honcho CLI's sign-in, the status and notice say why: pi keeps its own sign-in now, so run `/honcho login` once.
+- A self-hosted browser sign-in reuses the OAuth client pi registered earlier, even after `/honcho logout`, instead of registering a new one each time.
+- `honcho_chat` with `scope` or `workspace` and a key limited to a peer or session returns a clear result saying those need a workspace-level key, instead of an error that took memory offline.
 
 ## [1.0.1] - 2026-10-06
 

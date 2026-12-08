@@ -11,7 +11,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Connection, HonchoRuntime } from "../extensions/runtime.js";
 import { resolveSettings } from "../extensions/settings.js";
 import { registerTools } from "../extensions/tools.js";
-import { chatParameters, renderChatResult, runChat } from "../extensions/tools/chat.js";
+import {
+  KEY_LEVEL_NOTICE,
+  chatParameters,
+  isKeyLevelDenied,
+  renderChatResult,
+  runChat,
+} from "../extensions/tools/chat.js";
 import type { ToolRuntime } from "../extensions/tools/common.js";
 import {
   DERIVED_ONLY,
@@ -190,6 +196,47 @@ describe("honcho_chat execute", () => {
       ["q", { scope: ["honcho", "box"], reasoningLevel: "low" }],
     ]);
     expect(textOf(result)).toContain('[low · workspace · scope honcho, box] "q"');
+  });
+
+  it("a key too narrow for scope or workspace gets a clear result, not a failed sign-in", async () => {
+    const denied = (message: string) => () =>
+      Promise.reject(Object.assign(new Error(message), { status: 401 }));
+    for (const [opts, params] of [
+      [
+        { chat: denied("`scope` requires a workspace- or admin-level key") },
+        { query: "q", scope: "repo" },
+      ],
+      [
+        { workspaceChat: denied("JWT not permissioned for this resource") },
+        { query: "q", workspace: true },
+      ],
+    ] as const) {
+      const fake = fakeRuntime(opts);
+      const settled: string[] = [];
+      const call = (
+        fake.runtime as unknown as {
+          call: (fn: (c: unknown) => Promise<unknown>) => Promise<unknown>;
+        }
+      ).call;
+      (fake.runtime as unknown as { call: typeof call }).call = (fn) =>
+        call(fn).then(
+          (v) => (settled.push("resolved"), v),
+          (e) => (settled.push("rejected"), Promise.reject(e)),
+        );
+      const result = await runChat(fake.runtime, params, undefined, undefined);
+      expect(settled).toEqual(["resolved"]);
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain(KEY_LEVEL_NOTICE);
+    }
+  });
+
+  it("only the key-level messages count; an expired token is still a failed sign-in", () => {
+    const err = (message: string, status = 401) => Object.assign(new Error(message), { status });
+    expect(isKeyLevelDenied(err("`scope` requires a workspace- or admin-level key"))).toBe(true);
+    expect(isKeyLevelDenied(err("JWT not permissioned for this resource", 403))).toBe(true);
+    expect(isKeyLevelDenied(err("JWT expired"))).toBe(false);
+    expect(isKeyLevelDenied(err("Invalid JWT"))).toBe(false);
+    expect(isKeyLevelDenied(err("JWT not permissioned for this resource", 500))).toBe(false);
   });
 
   it("reports a failure as an error result, and an unavailable runtime as a throw", async () => {

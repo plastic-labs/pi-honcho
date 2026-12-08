@@ -2,7 +2,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { CredentialStore, SignInExpiredError } from "../extensions/auth/credentials.js";
+import {
+  CredentialStore,
+  SignInExpiredError,
+  clientsPath,
+  hasCliSignIn,
+} from "../extensions/auth/credentials.js";
 import type { OAuthTokens } from "../extensions/auth/credentials.js";
 import type { Fetch } from "../extensions/auth/oauth.js";
 import type { JsonObject } from "../extensions/config-file.js";
@@ -120,5 +125,52 @@ describe("CredentialStore", () => {
       token: "cli-key",
     });
     expect(readFile()).toEqual(old);
+  });
+});
+
+describe("hasCliSignIn", () => {
+  it("spots the honcho CLI's top-level grant that pi no longer shares", () => {
+    expect(hasCliSignIn({ oauth: grant({ clientId: "honcho-cli" }) })).toBe(true);
+    expect(hasCliSignIn({ auth: { oauth: grant({ clientId: "honcho-cli" }) } })).toBe(true);
+    expect(hasCliSignIn({ apiKey: "root-key" })).toBe(false);
+    expect(hasCliSignIn({ oauth: { accessToken: "a" } })).toBe(false);
+    expect(hasCliSignIn({ hosts: { pi: { oauth: grant() } } })).toBe(false);
+    expect(hasCliSignIn(null)).toBe(false);
+  });
+
+  it("a file with only the CLI's grant resolves to no credential for pi", () => {
+    writeFile({ oauth: { ...grant({ clientId: "honcho-cli" }) } } as unknown as JsonObject);
+    expect(new CredentialStore({ path, env: {} }).resolve(CLOUD)).toBeNull();
+  });
+});
+
+describe("remembered OAuth clients", () => {
+  const SELF = "https://honcho.example.test";
+
+  it("a registered client survives logout, so the next sign-in reuses it", async () => {
+    writeFile({});
+    const store = new CredentialStore({
+      path,
+      env: {},
+      fetchImpl: (async () => new Response("{}")) as Fetch,
+    });
+    await store.saveGrant(grant({ clientId: "dyn-123" }), SELF);
+    expect(store.rememberedClient(SELF)).toBe("dyn-123");
+    await store.removeGrant(SELF);
+    expect((readFile().hosts as JsonObject | undefined)?.pi).not.toHaveProperty("oauth");
+    expect(store.rememberedClient(SELF)).toBe("dyn-123");
+    expect(store.rememberedClient(`${SELF}/`)).toBe("dyn-123");
+    expect(store.rememberedClient(CLOUD)).toBeUndefined();
+  });
+
+  it("the shared clients aren't recorded, and the record sits beside the config, not in it", async () => {
+    writeFile({});
+    const store = new CredentialStore({ path, env: {} });
+    await store.saveGrant(grant({ clientId: "pi-honcho" }), CLOUD);
+    await store.saveGrant(grant({ clientId: "honcho-cli" }), CLOUD);
+    expect(store.rememberedClient(CLOUD)).toBeUndefined();
+    store.rememberClient(SELF, "dyn-9");
+    expect(JSON.parse(readFileSync(clientsPath(path), "utf8"))).toEqual({ [SELF]: "dyn-9" });
+    expect(JSON.stringify(readFile())).not.toContain("dyn-9");
   });
 });

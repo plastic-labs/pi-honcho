@@ -1,6 +1,9 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import {
   ensureFreshCredential,
   isCloud,
+  normalizeBaseUrl,
   pickCredential,
   piHonchoReader,
   readGrant,
@@ -8,7 +11,7 @@ import {
 } from "@honcho-ai/harness-plugin-core";
 import type { Credential, OAuthTokens } from "@honcho-ai/harness-plugin-core";
 import { HOST, getConfigPath, readConfig, updateHost } from "../config-file.js";
-import { defaultRevocationEndpoint, revokeToken } from "./oauth.js";
+import { CLI_CLIENT_ID, PI_CLIENT_ID, defaultRevocationEndpoint, revokeToken } from "./oauth.js";
 import type { Fetch } from "./oauth.js";
 
 export type { Credential, CredentialSource, OAuthTokens } from "@honcho-ai/harness-plugin-core";
@@ -22,6 +25,40 @@ export class SignInExpiredError extends Error {
 }
 
 type Env = Record<string, string | undefined>;
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * True when the file holds the honcho CLI's top-level sign-in. pi 1.0.x shared it; 1.1.0 keeps
+ * its own in `hosts.pi`, so a user on it is signed out until they run `/honcho login` once.
+ */
+export const hasCliSignIn = (file: unknown): boolean => {
+  if (!isObj(file)) {
+    return false;
+  }
+  const grant = isObj(file.oauth) ? file.oauth : isObj(file.auth) ? file.auth.oauth : undefined;
+  return (
+    isObj(grant) && typeof grant.accessToken === "string" && typeof grant.refreshToken === "string"
+  );
+};
+
+/** Clients pi registered with self-hosted servers, beside the config file, kept across logout. */
+export const clientsPath = (configPath: string): string =>
+  join(dirname(configPath), "pi-honcho-clients.json");
+
+const readClients = (path: string): Record<string, string> => {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    return isObj(parsed)
+      ? Object.fromEntries(
+          Object.entries(parsed).filter((e): e is [string, string] => typeof e[1] === "string"),
+        )
+      : {};
+  } catch {
+    return {};
+  }
+};
 
 export interface CredentialStoreOptions {
   path?: string;
@@ -70,9 +107,34 @@ export class CredentialStore {
   }
 
   /** An OAuth sign-in replaces pi's key so the new grant is the one in use. */
-  async saveGrant(tokens: OAuthTokens): Promise<void> {
+  async saveGrant(tokens: OAuthTokens, baseUrl?: string): Promise<void> {
     await saveGrant(this.path, HOST, tokens);
     updateHost({ apiKey: undefined }, this.path);
+    if (baseUrl) {
+      this.rememberClient(baseUrl, tokens.clientId);
+    }
+  }
+
+  /** A client pi registered with this server earlier, so sign-in after a logout reuses it. */
+  rememberedClient(baseUrl: string): string | undefined {
+    return readClients(clientsPath(this.path))[normalizeBaseUrl(baseUrl)];
+  }
+
+  /** Keeps a dynamically registered client id; the shared clients need no record. Never throws. */
+  rememberClient(baseUrl: string, clientId: string): void {
+    if (!clientId || clientId === PI_CLIENT_ID || clientId === CLI_CLIENT_ID) {
+      return;
+    }
+    try {
+      const path = clientsPath(this.path);
+      const clients = { ...readClients(path), [normalizeBaseUrl(baseUrl)]: clientId };
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      const tmp = `${path}.${process.pid}.tmp`;
+      writeFileSync(tmp, `${JSON.stringify(clients, null, 2)}\n`, { mode: 0o600 });
+      renameSync(tmp, path);
+    } catch {
+      // A lost record only means the next sign-in registers a new client
+    }
   }
 
   /** A key replaces pi's grant, which would otherwise outrank it while live. */

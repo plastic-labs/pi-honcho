@@ -52,7 +52,8 @@ const loginTarget = (
   endpoint: runtime.host,
   workspace: runtime.settings.workspace,
   registeredClientId: () =>
-    readGrant(readConfig(runtime.store.path), HOST, piHonchoReader)?.clientId,
+    readGrant(readConfig(runtime.store.path), HOST, piHonchoReader)?.clientId ??
+    runtime.store.rememberedClient(runtime.settings.baseUrl),
   setSigningIn: (on) => (on ? footer.hold() : footer.release()),
 });
 
@@ -111,7 +112,7 @@ const completeLogin = async (
   }
   try {
     if (result.kind === "oauth") {
-      await runtime.store.saveGrant(result.tokens);
+      await runtime.store.saveGrant(result.tokens, runtime.settings.baseUrl);
     } else {
       runtime.store.savePiKey(result.key);
     }

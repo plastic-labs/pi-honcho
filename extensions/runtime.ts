@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { migrateHost, piHonchoReader } from "@honcho-ai/harness-plugin-core";
 import type { Session } from "@honcho-ai/sdk";
 import { AuthenticationError, Peer, ServerError, TimeoutError } from "@honcho-ai/sdk";
-import { CredentialStore, SignInExpiredError } from "./auth/credentials.js";
+import { CredentialStore, SignInExpiredError, hasCliSignIn } from "./auth/credentials.js";
 import type { Credential } from "./auth/credentials.js";
 import {
   ConfigParseError,
@@ -40,6 +40,31 @@ import type { PiSettings } from "./settings.js";
 import { FooterStatus } from "./ui/status.js";
 
 /** Shown once when the key can't add sessions to scopes. */
+/**
+ * True when Honcho has no session by this name, or one with no messages: adding scopes then
+ * queues no backfill. Any failure (a key that can't list sessions, say) means "don't attach".
+ */
+export const isNewToHoncho = async (
+  honcho: Pick<Clients["fast"], "sessions">,
+  sessionName: string,
+): Promise<boolean> => {
+  try {
+    const page = await honcho.sessions({ filters: { id: sessionName }, size: 1 });
+    const found = page.items[0];
+    if (!found) {
+      return true;
+    }
+    const messages = await found.messages({ size: 1 });
+    return messages.items.length === 0;
+  } catch {
+    return false;
+  }
+};
+
+/** Signed out while the file still holds the honcho CLI's sign-in, which 1.0.x shared. */
+export const CLI_SIGN_IN_NOTICE =
+  "pi now keeps its own Honcho sign-in instead of sharing the honcho CLI's, so it isn't signed in yet. Run /honcho login once.";
+
 export const SCOPES_DENIED_NOTICE =
   "This Honcho key can't add sessions to scopes (that needs a workspace-level key), so sessions are saved without their repo and host scopes.";
 
@@ -110,6 +135,9 @@ export class HonchoRuntime {
   private scopesNotice: string | undefined;
   /** `config.legacy_env` is logged once per process. */
   private legacyEnvLogged = false;
+  /** Signed out, but the honcho CLI's shared sign-in is in the file: say why. */
+  private onCliSignIn = false;
+  private cliNoticeShown = false;
   /** The startup config move; connect() and ready() wait for it so they never read the old shape. */
   private migrating: Promise<void> | undefined;
 
@@ -222,6 +250,15 @@ export class HonchoRuntime {
       }
     }
     this.credential = this.store.resolve(this.settings.baseUrl);
+    this.onCliSignIn = !this.credential && hasCliSignIn(this.file);
+    if (this.onCliSignIn) {
+      this.settings.warnings.unshift(CLI_SIGN_IN_NOTICE);
+      if (!this.cliNoticeShown) {
+        this.cliNoticeShown = true;
+        this.log("auth.cli_sign_in_not_shared", {});
+        this.safe(() => this.ctx?.ui.notify(`honcho: ${CLI_SIGN_IN_NOTICE}`, "warning"));
+      }
+    }
     this.syncTools();
     if (!this.credential) {
       this.setPhase("signed-out");
@@ -365,6 +402,10 @@ export class HonchoRuntime {
           undefined,
           () => Promise.resolve(),
         );
+        // A resumed pi session can still be new to Honcho (started under 1.0.1, or never saved)
+        if (!attach && !this.newSession && scopes.length > 0 && !this.scopesDenied) {
+          attach = await isNewToHoncho(clients.fast, sessionName);
+        }
         // Both peers join with Honcho's defaults: each observes itself, not the other
         let session: Session;
         try {
@@ -592,7 +633,9 @@ export class HonchoRuntime {
   describeUnavailable(): string {
     switch (this.phase) {
       case "signed-out":
-        return "Not signed in to Honcho. Run /honcho login.";
+        return this.onCliSignIn
+          ? CLI_SIGN_IN_NOTICE
+          : "Not signed in to Honcho. Run /honcho login.";
       case "expired":
         return "Honcho sign-in expired. Run /honcho login.";
       case "unreachable":
