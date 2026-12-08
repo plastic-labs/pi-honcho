@@ -1,12 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { JsonObject } from "../extensions/config-file.js";
-import {
-  disabledByEnv,
-  endpointLabel,
-  resolveSettings,
-  toHonchoId,
-  withLegacyEnv,
-} from "../extensions/settings.js";
+import { endpointLabel, resolveSettings, toHonchoId } from "../extensions/settings.js";
 
 const ENV = { USER: "localuser" };
 
@@ -50,32 +44,5 @@ describe("resolveSettings", () => {
     expect(toHonchoId("--a b--")).toBe("a-b");
     expect(toHonchoId("!!!")).toBe("user");
     expect(endpointLabel("https://api.honcho.dev")).toBe("api.honcho.dev");
-  });
-});
-
-describe("legacy env names", () => {
-  it("maps 1.0.x names onto the current ones, the current name winning", () => {
-    const { env, deprecated } = withLegacyEnv({
-      HONCHO_ENDPOINT: "http://127.0.0.1:9000",
-      HONCHO_WORKSPACE: "current-ws",
-      HONCHO_WORKSPACE_ID: "legacy-ws",
-    });
-    expect(env.HONCHO_BASE_URL).toBe("http://127.0.0.1:9000");
-    expect(env.HONCHO_WORKSPACE).toBe("current-ws");
-    expect(deprecated).toEqual([
-      "HONCHO_ENDPOINT is deprecated; set HONCHO_BASE_URL instead",
-      "HONCHO_WORKSPACE_ID is deprecated; set HONCHO_WORKSPACE instead",
-    ]);
-    const settings = resolveSettings({}, { HONCHO_URL: "http://127.0.0.1:9001", USER: "u" });
-    expect(settings.baseUrl).toBe("http://127.0.0.1:9001");
-    expect(settings.sources.baseUrl).toBe("env");
-    expect(settings.warnings).toContain("HONCHO_URL is deprecated; set HONCHO_BASE_URL instead");
-  });
-
-  it("turns pi-honcho off only for HONCHO_ENABLED=false", () => {
-    expect(disabledByEnv({ HONCHO_ENABLED: "false" })).toBe(true);
-    expect(disabledByEnv({ HONCHO_ENABLED: " FALSE " })).toBe(true);
-    expect(disabledByEnv({ HONCHO_ENABLED: "true" })).toBe(false);
-    expect(disabledByEnv({})).toBe(false);
   });
 });

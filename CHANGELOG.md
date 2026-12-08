@@ -8,7 +8,7 @@ All notable changes to `@honcho-ai/pi-honcho` are documented in this file.
 - Every message is saved, one-word replies included; slash commands and extension-started runs are not. A message over 24k characters is split into parts that join back to the exact text; 1.0.1 dropped the whitespace at each split. Both peers join with Honcho's default observation.
 - Config is `hosts.pi` only (`apiKey` or pi's own `oauth`, `peerName`, `workspace`, `aiPeer`, `baseUrl`), moved there from older files on startup. Removed: `/honcho on`/`off`, session strategies and the injection and tool settings.
 - A sign-in through the honcho CLI's grant is no longer shared: pi asks you to sign in once and keeps its own grant in `hosts.pi`. Device sign-in uses pi's own client (`pi-honcho`) instead of falling back to the CLI's.
-- `HONCHO_URL`, `HONCHO_ENDPOINT` and `HONCHO_WORKSPACE_ID` still work for this release, with a warning; use `HONCHO_BASE_URL` and `HONCHO_WORKSPACE`. `HONCHO_ENABLED=false` still turns pi-honcho off for this release; remove or disable the extension in pi instead.
+- On the first start, `HONCHO_ENDPOINT` and `HONCHO_WORKSPACE_ID` are moved into `hosts.pi` (`baseUrl`, `workspace`) unless `HONCHO_BASE_URL` / `HONCHO_WORKSPACE` is set. As in 1.0.x they win over the file's value on that start, and the status panel lists what moved. After that they aren't read; if one is still set to a different value (for example in a project's `.envrc`), the status panel says to rename it. `HONCHO_URL`, the Honcho SDK's own name, still sets the base URL. `HONCHO_ENABLED` is no longer read; turn pi-honcho off with `pi config`.
 
 ## [1.0.1] - 2026-10-06
 

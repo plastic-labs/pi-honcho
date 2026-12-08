@@ -5,6 +5,7 @@ import {
   resolveConfig,
 } from "@honcho-ai/harness-plugin-core";
 import { HOST, hostBlock } from "./config-file.js";
+import { envMismatches } from "./env-transfer.js";
 import type { Json, JsonObject } from "./config-file.js";
 
 export type ReasoningLevel = "minimal" | "low" | "medium" | "high" | "max";
@@ -54,36 +55,14 @@ export interface PiSettings {
 
 type Env = Record<string, string | undefined>;
 
-/** Env names 1.0.x read, and the name each one now stands in for. */
-export const LEGACY_ENV: ReadonlyArray<readonly [legacy: string, current: string]> = [
-  ["HONCHO_URL", "HONCHO_BASE_URL"],
-  ["HONCHO_ENDPOINT", "HONCHO_BASE_URL"],
-  ["HONCHO_WORKSPACE_ID", "HONCHO_WORKSPACE"],
-];
-
 /**
- * The env with 1.0.x names copied onto the current ones, for one release.
- * A current name that is set wins. Each legacy name in use gets a warning.
+ * `HONCHO_URL` is the Honcho SDK's own base-URL name; it stands in for `HONCHO_BASE_URL` when
+ * that is unset. pi-honcho 1.0.x's other names are moved into `hosts.pi` once (env-transfer.ts).
  */
-export const withLegacyEnv = (env: Env): { env: Env; deprecated: string[] } => {
-  const out: Env = { ...env };
-  const deprecated: string[] = [];
-  for (const [legacy, current] of LEGACY_ENV) {
-    const value = env[legacy]?.trim();
-    if (!value) {
-      continue;
-    }
-    deprecated.push(`${legacy} is deprecated; set ${current} instead`);
-    if (!out[current]?.trim()) {
-      out[current] = value;
-    }
-  }
-  return { env: out, deprecated };
-};
-
-/** `HONCHO_ENABLED=false` still turns pi-honcho off for one release; remove the extension instead. */
-export const disabledByEnv = (env: Env = process.env): boolean =>
-  env.HONCHO_ENABLED?.trim().toLowerCase() === "false";
+const withSdkEnv = (env: Env): Env =>
+  !env.HONCHO_BASE_URL?.trim() && env.HONCHO_URL?.trim()
+    ? { ...env, HONCHO_BASE_URL: env.HONCHO_URL.trim() }
+    : env;
 
 const ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
@@ -115,7 +94,7 @@ export const configWarnings = (file: JsonObject): string[] =>
 
 /** Only `hosts.pi` and `HONCHO_*` are read; nothing at the top level. */
 export const resolveSettings = (file: JsonObject, rawEnv: Env = process.env): PiSettings => {
-  const { env, deprecated } = withLegacyEnv(rawEnv);
+  const env = withSdkEnv(rawEnv);
   const pi = hostBlock(file);
   const core = resolveConfig(file, {
     host: HOST,
@@ -125,7 +104,7 @@ export const resolveSettings = (file: JsonObject, rawEnv: Env = process.env): Pi
   });
   const source = (envVar: string, key: string): SettingSource =>
     env[envVar] ? "env" : str(pi[key]) ? "pi" : "default";
-  const warnings = [...configWarnings(file), ...deprecated];
+  const warnings = [...configWarnings(file), ...envMismatches(file, rawEnv)];
 
   const ids = { workspace: core.workspace, peerName: core.peerName, aiPeer: core.aiPeer };
   for (const [key, value] of Object.entries(ids)) {

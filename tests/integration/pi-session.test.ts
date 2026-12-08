@@ -349,7 +349,7 @@ describe("recall and legacy env names", () => {
   );
 
   it(
-    "reads HONCHO_URL and HONCHO_WORKSPACE_ID as 1.0.x did, with a warning in the log",
+    "moves HONCHO_WORKSPACE_ID into hosts.pi once and keeps HONCHO_URL as the base URL",
     { timeout: TIMEOUT },
     async () => {
       const base = process.env.HONCHO_BASE_URL;
@@ -361,10 +361,12 @@ describe("recall and legacy env names", () => {
         pi.script("Ok.");
         await pi.session.prompt("Hello there, what do you know?");
         expect(mock.calls("session")[0]?.params.workspace).toBe("legacy-ws");
+        const file = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, any>;
+        expect(file.hosts.pi.workspace).toBe("legacy-ws");
+        expect(file.hosts.pi.baseUrl).toBeUndefined();
         const log = readFileSync(join(root, ".honcho", "pi-honcho.log"), "utf8");
-        expect(log).toContain('"event":"config.deprecated_env"');
-        expect(log).toContain("HONCHO_URL is deprecated; set HONCHO_BASE_URL instead");
-        expect(log).toContain("HONCHO_WORKSPACE_ID is deprecated; set HONCHO_WORKSPACE instead");
+        expect(log).toContain('"event":"config.env_moved"');
+        expect(log).not.toContain("deprecated");
       } finally {
         delete process.env.HONCHO_URL;
         delete process.env.HONCHO_WORKSPACE_ID;
@@ -374,7 +376,7 @@ describe("recall and legacy env names", () => {
   );
 
   it(
-    "stays off with HONCHO_ENABLED=false: no tools, no Honcho calls",
+    "ignores HONCHO_ENABLED: pi's own config turns extensions off",
     { timeout: TIMEOUT },
     async () => {
       process.env.HONCHO_ENABLED = "false";
@@ -382,9 +384,10 @@ describe("recall and legacy env names", () => {
         const pi = await boot();
         pi.script("Ok.");
         await pi.session.prompt("Hello there, what do you know?");
-        expect(declaredTools(request(pi, 0)).filter((t) => HONCHO_TOOLS.includes(t))).toEqual([]);
-        expect(systemSections(request(pi, 0)).honcho_memory).toBeUndefined();
-        expect(mock.requests).toEqual([]);
+        expect(declaredTools(request(pi, 0)).filter((t) => HONCHO_TOOLS.includes(t))).not.toEqual(
+          [],
+        );
+        expect(mock.requests).not.toEqual([]);
       } finally {
         delete process.env.HONCHO_ENABLED;
       }

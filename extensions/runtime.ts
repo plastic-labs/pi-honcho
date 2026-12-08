@@ -25,14 +25,9 @@ import type { Clients } from "./honcho.js";
 import { log, logPath } from "./log.js";
 import { START_ENTRY_TYPE, fetchStartupMemory } from "./memory.js";
 import type { StartEntryData, StartupMemory } from "./memory.js";
+import { hasEnvrc, isUpgradeStart, transferEnv, transferNotice } from "./env-transfer.js";
 import { sessionNameFor, sessionScopes } from "./session-name.js";
-import {
-  DEAD_HOST_KEYS,
-  TIMEOUT_MS,
-  endpointLabel,
-  resolveSettings,
-  withLegacyEnv,
-} from "./settings.js";
+import { DEAD_HOST_KEYS, TIMEOUT_MS, endpointLabel, resolveSettings } from "./settings.js";
 import type { PiSettings } from "./settings.js";
 import { FooterStatus } from "./ui/status.js";
 
@@ -89,7 +84,8 @@ export class HonchoRuntime {
   /** pi started a new session, so its Honcho session is new and joins the repo and host scopes. */
   private newSession = false;
   private migrationStarted = false;
-  private legacyEnvLogged = false;
+  /** Shown in the status panel for this process when 1.0.x env names were moved into `hosts.pi`. */
+  private envNotice: string | undefined;
   /** The startup config move; connect() and ready() wait for it so they never read the old shape. */
   private migrating: Promise<void> | undefined;
 
@@ -125,6 +121,7 @@ export class HonchoRuntime {
       return undefined;
     }
     this.migrationStarted = true;
+    const upgrade = isUpgradeStart(this.store.path);
     this.migrating = migrateHost(this.store.path, HOST, DEAD_HOST_KEYS, piHonchoReader)
       .then(
         (changed) => {
@@ -134,6 +131,16 @@ export class HonchoRuntime {
           }
         },
         (error: unknown) => this.log("config.migrate_failed", { error: errorMessage(error) }),
+      )
+      .then(() => transferEnv(this.store.path, process.env, { upgrade }))
+      .then(
+        (moved) => {
+          if (moved.length) {
+            this.envNotice = transferNotice(moved, hasEnvrc());
+            this.log("config.env_moved", { moved, envrc: hasEnvrc() });
+          }
+        },
+        (error: unknown) => this.log("config.env_move_failed", { error: errorMessage(error) }),
       )
       .finally(() => {
         this.migrating = undefined;
@@ -182,7 +189,9 @@ export class HonchoRuntime {
       return false;
     }
     this.settings = resolveSettings(this.file);
-    this.logLegacyEnv();
+    if (this.envNotice) {
+      this.settings.warnings.unshift(this.envNotice);
+    }
     this.credential = this.store.resolve(this.settings.baseUrl);
     this.syncTools();
     if (!this.credential) {
@@ -666,18 +675,6 @@ export class HonchoRuntime {
     this.model = model;
     if (this.connection) {
       setModel(this.connection.clients, model);
-    }
-  }
-
-  /** One log line per process when a 1.0.x env name is still set. */
-  private logLegacyEnv(): void {
-    if (this.legacyEnvLogged) {
-      return;
-    }
-    this.legacyEnvLogged = true;
-    const { deprecated } = withLegacyEnv(process.env);
-    if (deprecated.length) {
-      this.log("config.deprecated_env", { warnings: deprecated });
     }
   }
 

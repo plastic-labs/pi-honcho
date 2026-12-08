@@ -67,14 +67,16 @@ On startup pi moves settings an older version kept at the top level (`apiKey`, `
 
 Environment variables win over the config file. `/honcho config` names the variable when one is shadowing a saved value.
 
-| Variable             | Overrides            |
-| -------------------- | -------------------- |
-| `HONCHO_API_KEY`     | the saved sign-in    |
-| `HONCHO_BASE_URL`    | endpoint             |
-| `HONCHO_WORKSPACE`   | workspace            |
-| `HONCHO_PEER_NAME`   | your peer            |
-| `HONCHO_AI_PEER`     | agent peer           |
-| `HONCHO_CONFIG_PATH` | config file location |
+| Variable             | Overrides                                                  |
+| -------------------- | ---------------------------------------------------------- |
+| `HONCHO_API_KEY`     | the saved sign-in                                          |
+| `HONCHO_BASE_URL`    | endpoint (`HONCHO_URL`, the Honcho SDK's name, also works) |
+| `HONCHO_WORKSPACE`   | workspace                                                  |
+| `HONCHO_PEER_NAME`   | your peer                                                  |
+| `HONCHO_AI_PEER`     | agent peer                                                 |
+| `HONCHO_CONFIG_PATH` | config file location                                       |
+
+pi-honcho 1.0's `HONCHO_ENDPOINT` and `HONCHO_WORKSPACE_ID` are moved into `hosts.pi` the first time 1.1 starts, and aren't read after that. To turn pi-honcho off, use `pi config` (`pi config --local` for one project).
 
 ## Trying a local checkout
 

@@ -14,8 +14,7 @@ import {
   shouldSkipPrompt,
 } from "./memory.js";
 import { HonchoRuntime } from "./runtime.js";
-import { log } from "./log.js";
-import { TURN_BUDGET_MS, disabledByEnv } from "./settings.js";
+import { TURN_BUDGET_MS } from "./settings.js";
 import { registerTools } from "./tools.js";
 import { PendingTurn } from "./ui/pending.js";
 import { registerRenderers } from "./ui/renderers.js";
@@ -33,13 +32,6 @@ const isNewSession = (reason: string, ctx: ExtensionContext): boolean => {
 };
 
 export default function honcho(pi: ExtensionAPI): void {
-  if (disabledByEnv()) {
-    log("disabled", {
-      reason:
-        "HONCHO_ENABLED=false is deprecated and will be removed; uninstall or disable the extension in pi instead",
-    });
-    return;
-  }
   const runtime = new HonchoRuntime(pi);
   const uploads = new UploadQueue((error) => {
     runtime.lastError = `saving messages failed: ${errorMessage(error)}`;
