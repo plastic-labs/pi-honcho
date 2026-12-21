@@ -9,7 +9,7 @@ Honcho learns from your pi conversations and brings that context back:
 - **Sessions**: each pi session is one Honcho session, named by pi's session id. A new session joins two scopes: its git repository (linked worktrees share the repo's) and this machine's short hostname.
 - **Session start**: memory directives and your peer card are added to the system prompt. A collapsible `◆ honcho` entry shows what was loaded.
 - **Each turn**: Honcho is asked about your prompt (medium reasoning) and its answer is added after it as a collapsible `◆ honcho` entry. One-word replies, slash commands and runs other extensions start are skipped. The check waits at most 30 seconds, then the turn continues without it.
-- **Saving**: every message you type and every reply pi gives is saved after each run, long ones in parts. Slash commands (skills, prompt templates) and runs other extensions start are not saved.
+- **Saving**: every message you type and every reply pi gives is saved after each run, long ones in parts. Slash commands (skills, prompt templates) and runs other extensions start are not saved. When a pi session starts another `pi` process as a sub-agent, the sub-agent's messages carry `subagent: true` and `parent_session_id` in their metadata, and the prompt it was handed carries `handoff: true`.
 - **Tools**: the model calls `honcho_chat` when it needs to recall something: about you by default, limited to a `scope`, or across the whole `workspace`, with a `reasoning_level`. `honcho_search` searches past messages and the conclusions Honcho derived.
 
 The footer shows the connection state: `● honcho  user@pi · 019a2b3c-… · 1,284 conclusions`.

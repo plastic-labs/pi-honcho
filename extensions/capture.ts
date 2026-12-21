@@ -19,6 +19,8 @@ export interface CapturedMessage {
   role: "user" | "assistant";
   text: string;
   timestamp?: number;
+  /** The prompt a parent agent gave this sub-agent. */
+  handoff?: boolean;
 }
 
 interface ContentBlock {
@@ -149,13 +151,13 @@ export interface UploadTarget {
 export const toInputs = (
   target: UploadTarget,
   messages: CapturedMessage[],
-  meta: Record<string, string>,
+  meta: Record<string, unknown>,
 ) =>
   messages.flatMap((message) => {
     const peer = message.role === "user" ? target.userPeer : target.aiPeer;
     return chunkText(message.text).map((chunk) =>
       peer.message(chunk, {
-        metadata: meta,
+        metadata: message.handoff ? { ...meta, handoff: true } : meta,
         createdAt: message.timestamp ? new Date(message.timestamp) : undefined,
       }),
     );

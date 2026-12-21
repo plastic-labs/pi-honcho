@@ -2,6 +2,10 @@
 
 All notable changes to `@honcho-ai/pi-honcho` are documented in this file.
 
+## [1.1.1] - unreleased
+
+- Messages saved by a sub-agent (a `pi` process another pi session started, as pi's `subagent` example does) are labelled in their metadata: `subagent: true` and `parent_session_id` on each one, and `handoff: true` on the prompt the parent agent wrote. Peers and sessions are unchanged.
+
 ## [1.1.0] - unreleased
 
 - One Honcho session per pi session, joined to repo and host scopes when created. Session start injects directives and the peer card. Each turn still asks Honcho about the prompt, at 1.0.1's defaults; `context` mode is removed. `honcho_chat` takes `query`, `scope`, `workspace` and `reasoning_level`; conclusion search returns derived conclusions only.
