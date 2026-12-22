@@ -15,6 +15,7 @@ import {
 } from "./memory.js";
 import { HonchoRuntime } from "./runtime.js";
 import { TURN_BUDGET_MS } from "./settings.js";
+import { subagentLabels, takeHandoff, trackSubagent } from "./subagent.js";
 import { registerTools } from "./tools.js";
 import { PendingTurn } from "./ui/pending.js";
 import { registerRenderers } from "./ui/renderers.js";
@@ -60,6 +61,7 @@ export default function honcho(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", (event, ctx) => {
+    trackSubagent(ctx.sessionManager.getSessionId());
     runtime.start(ctx, { newSession: isNewSession(event.reason, ctx) });
   });
 
@@ -157,14 +159,26 @@ export default function honcho(pi: ExtensionAPI): void {
     extensionTexts = [];
     const { phase } = runtime;
     // A run another extension started is a system run, not the user's conversation
-    if (phase === "signed-out" || phase === "error" || prompt?.fromExtension) {
+    if (prompt?.fromExtension) {
+      return;
+    }
+    const firstRun = takeHandoff();
+    if (phase === "signed-out" || phase === "error") {
       return;
     }
     const messages = extractMessages(event.messages, prompt);
     if (!messages.length) {
       return;
     }
-    const meta = { source: "pi", pi_session: runtime.ctx?.sessionManager.getSessionId() ?? "" };
+    // A dropped prompt (a slash command) leaves a reply first; no later message is the hand-off
+    if (firstRun && messages[0]?.role === "user") {
+      messages[0].handoff = true;
+    }
+    const meta = {
+      source: "pi",
+      pi_session: runtime.ctx?.sessionManager.getSessionId() ?? "",
+      ...subagentLabels(),
+    };
     uploads.enqueue(() =>
       runtime.call(async (c) => {
         const inputs = toInputs(c, messages, meta);

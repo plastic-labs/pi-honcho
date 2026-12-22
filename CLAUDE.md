@@ -37,6 +37,7 @@ To run a checkout without the user's installed extensions or their real config: 
 - Set the `honcho_memory` section on every `before_agent_start`. Skipping it once makes pi emit a patch that removes it. It is rebuilt each turn so the tool hints follow `/honcho config`.
 - `honcho-turn` is a custom message, so it is sent to the model even when `display` is false. `honcho-start`, `honcho-status` and `honcho-login` are custom entries: display only, never sent.
 - Recall and saving use the text the user typed, captured from the `input` event. `before_agent_start` and `agent_end` see skill and template expansions; those must never be saved as the user's words. Prompts from other extensions get no recall and aren't saved.
+- pi gives a sub-agent (a child `pi` process) no link to its parent. `subagent.ts` exports `PI_HONCHO_PARENT_SESSION=<pid>:<session id>` at `session_start`; a different pid there means this process is a sub-agent. The inherited parent is kept on `globalThis`, since the factory re-runs after the variable is overwritten.
 - ctrl+o is one global expand toggle. `setStatus` is a single line. Extensions can't add lines under `[Extensions]`.
 - Tool schemas: no `maxItems` or `minimum`/`maximum`, because Anthropic then sends the tool non-strict. Clamp in `execute`.
 - pi packages go in `peerDependencies: "*"` and never in `dependencies`. Runtime deps stay at `@honcho-ai/sdk` and `@honcho-ai/harness-plugin-core`.
