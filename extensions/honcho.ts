@@ -75,6 +75,12 @@ export const errorMessage = (error: unknown): string => {
   return String(error);
 };
 
+/** Honcho's own words, with the link to fix it, when it refused a request for lack of credits (402). */
+export const outOfCredits = (error: unknown): string | undefined =>
+  error instanceof HonchoError && error.status === 402
+    ? error.message.replace(/^Payment required:\s*/, "") || "The Honcho account is out of credits."
+    : undefined;
+
 export class TurnTimeoutError extends Error {
   constructor(readonly ms: number) {
     super(`timed out after ${Math.round(ms / 1000)}s`);

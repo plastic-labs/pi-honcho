@@ -2,6 +2,10 @@
 
 All notable changes to `@honcho-ai/pi-honcho` are documented in this file.
 
+## [1.1.2] - unreleased
+
+- When the Honcho account is out of credits, pi says so once, with Honcho's reason and the billing link, and once when memory is back. The footer shows `out of credits · memory paused` until then, and `/honcho` shows the reason. This replaces a warning on every turn.
+
 ## [1.1.1] - unreleased
 
 - Messages saved by a sub-agent (a `pi` process another pi session started, as pi's `subagent` example does) are labelled in their metadata: `subagent: true` and `parent_session_id` on each one, and `handoff: true` on the prompt the parent agent wrote. Peers and sessions are unchanged.

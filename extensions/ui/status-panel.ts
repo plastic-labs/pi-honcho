@@ -187,7 +187,12 @@ export const collectStatus = async (
     peers: { user: settings.peerName, ai: settings.aiPeer, scope: peersScope(settings.sources) },
     session: sessionOf(runtime),
     tools: [TOOL_NAMES.chat, TOOL_NAMES.search],
-    warnings: [...settings.warnings],
+    warnings: [
+      ...(runtime.paused
+        ? [`memory is paused and messages aren't being saved. ${runtime.paused}`]
+        : []),
+      ...settings.warnings,
+    ],
   };
 
   if (!connected) {

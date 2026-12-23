@@ -5,7 +5,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { UploadQueue, extractMessages, toInputs, uploadBatches } from "./capture.js";
 import { registerCommands } from "./commands.js";
-import { errorMessage, withTimeout } from "./honcho.js";
+import { errorMessage, outOfCredits, withTimeout } from "./honcho.js";
 import {
   SECTION_NAME,
   TURN_MESSAGE_TYPE,
@@ -115,6 +115,7 @@ export default function honcho(pi: ExtensionAPI): void {
         withTimeout(
           runtime.call((c) => recallForTurn(c.dialecticPeer, runtime.settings.peerName, query), {
             quiet: true,
+            paid: true,
           }),
           budgetMs,
         ),
@@ -134,6 +135,10 @@ export default function honcho(pi: ExtensionAPI): void {
     } catch (error) {
       const timedOut = (error as Error)?.name === "TurnTimeoutError";
       runtime.log("recall.failed", { error: errorMessage(error), timedOut });
+      // The runtime has said so, once
+      if (outOfCredits(error)) {
+        return undefined;
+      }
       runtime.safe(() =>
         runtime.ctx?.ui.notify(
           timedOut
@@ -180,15 +185,18 @@ export default function honcho(pi: ExtensionAPI): void {
       ...subagentLabels(),
     };
     uploads.enqueue(() =>
-      runtime.call(async (c) => {
-        const inputs = toInputs(c, messages, meta);
-        await uploadBatches(c.session, inputs);
-        runtime.log("messages.saved", {
-          session: c.sessionName,
-          messages: messages.length,
-          chunks: inputs.length,
-        });
-      }),
+      runtime.call(
+        async (c) => {
+          const inputs = toInputs(c, messages, meta);
+          await uploadBatches(c.session, inputs);
+          runtime.log("messages.saved", {
+            session: c.sessionName,
+            messages: messages.length,
+            chunks: inputs.length,
+          });
+        },
+        { paid: true },
+      ),
     );
   });
 

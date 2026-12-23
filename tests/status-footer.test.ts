@@ -57,6 +57,10 @@ describe("renderFooter copy (StatusLine.dc.html)", () => {
     expect(plain({ kind: "expired" })).toBe("▲ honcho  sign-in expired · /honcho login");
   });
 
+  it("out of credits", () => {
+    expect(plain({ kind: "paused" })).toBe("▲ honcho  out of credits · memory paused");
+  });
+
   it("endpoint unreachable", () => {
     expect(plain({ kind: "unreachable", host: "api.honcho.dev" })).toBe(
       "▲ honcho  api.honcho.dev unreachable · memory paused, retrying",
