@@ -372,3 +372,37 @@ describe("capture of typed prompts", () => {
     expect(saved?.text).toBe(typed);
   });
 });
+
+describe("out of credits", () => {
+  it(
+    "says once that it is out of credits, and once that it is back",
+    { timeout: TIMEOUT },
+    async () => {
+      const pi = await boot();
+      const refused = {
+        status: 402,
+        detail: "Payment required: Insufficient credits. LINK",
+        times: 2,
+      };
+      mock.fail("chat", refused);
+      mock.fail("messages", refused);
+      pi.script("One.", "Two.", "Three.");
+      const notices = () => pi.notifications.map((n) => n.message);
+
+      for (const [i, prompt] of ["What is one?", "What is two?"].entries()) {
+        await pi.session.prompt(prompt);
+        await mock.waitFor(() => mock.calls("messages").length > i, 3_000);
+        await quiesce();
+      }
+      expect(notices()).toEqual([
+        "honcho: memory is paused and messages aren't being saved. Insufficient credits. LINK",
+      ]);
+      expect(runtimeOf().footer.base).toEqual({ kind: "paused" });
+
+      await pi.session.prompt("What is three?");
+      await quiesce();
+      expect(notices().slice(1)).toEqual([expect.stringContaining("saving again")]);
+      expect(runtimeOf().footer.base.kind).toBe("connected");
+    },
+  );
+});

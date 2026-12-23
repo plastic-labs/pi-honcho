@@ -11,6 +11,7 @@ export type FooterState =
   | { kind: "connected"; peer: string; workspace: string; session: string; conclusions?: number }
   | { kind: "working"; label: string; since: number }
   | { kind: "expired" }
+  | { kind: "paused" }
   | { kind: "unreachable"; host: string }
   | { kind: "error"; message: string };
 
@@ -47,6 +48,8 @@ export const renderFooter = (
       return `${dim("○")} ${label}${dim("  not signed in · /honcho login")}`;
     case "expired":
       return `${theme.fg("warning", "▲")} ${label}${theme.fg("warning", "  sign-in expired · /honcho login")}`;
+    case "paused":
+      return `${theme.fg("warning", "▲")} ${label}${theme.fg("warning", "  out of credits · memory paused")}`;
     case "unreachable":
       return `${theme.fg("error", "▲")} ${label}${theme.fg("error", `  ${state.host} unreachable · memory paused, retrying`)}`;
     case "error":

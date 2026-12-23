@@ -17,6 +17,7 @@ import {
   classify,
   createClients,
   errorMessage,
+  outOfCredits,
   setModel,
   setToken,
   tokenOf,
@@ -116,6 +117,8 @@ export class HonchoRuntime {
   conclusions: number | undefined;
   phase: RuntimePhase = "idle";
   lastError: string | undefined;
+  /** Why Honcho refuses to save and answer, when the account is out of credits. */
+  paused: string | undefined;
   ctx: ExtensionContext | undefined;
   private connecting: Promise<Connection | undefined> | undefined;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -552,10 +555,11 @@ export class HonchoRuntime {
   /**
    * Runs a Honcho call with token refresh, one retry after a 401, and footer bookkeeping.
    * `quiet` keeps slow-endpoint failures (5xx, timeouts) from marking Honcho unreachable.
+   * `paid` marks a call that needs credits, so its success ends an out-of-credits pause.
    */
   async call<T>(
     fn: (connection: Connection) => Promise<T>,
-    opts: { quiet?: boolean } = {},
+    opts: { quiet?: boolean; paid?: boolean } = {},
   ): Promise<T> {
     const { generation } = this;
     const connection = this.connection ?? (await this.connect());
@@ -592,8 +596,15 @@ export class HonchoRuntime {
       if (!this.stale(generation) && this.connection === connection && this.phase !== "connected") {
         this.setPhase("connected");
       }
+      if (opts.paid && !this.stale(generation)) {
+        this.setPaused(undefined);
+      }
       return result;
     } catch (error) {
+      const reason = outOfCredits(error);
+      if (reason && !this.stale(generation)) {
+        this.setPaused(reason);
+      }
       const kind = classify(error);
       const slow = error instanceof ServerError || error instanceof TimeoutError;
       if (
@@ -628,6 +639,24 @@ export class HonchoRuntime {
       this.credential = fresh;
       return fn();
     }
+  }
+
+  /** Says once when memory pauses for lack of credits and once when it is back; the footer follows. */
+  private setPaused(reason: string | undefined): void {
+    if (reason === this.paused) {
+      return;
+    }
+    this.paused = reason;
+    this.log(reason ? "paused" : "resumed", { reason });
+    this.safe(() =>
+      this.ctx?.ui.notify(
+        reason
+          ? `honcho: memory is paused and messages aren't being saved. ${reason}`
+          : "honcho: memory is saving again. Messages from while it was paused were not saved.",
+        reason ? "warning" : "info",
+      ),
+    );
+    this.setPhase(this.phase);
   }
 
   describeUnavailable(): string {
@@ -714,6 +743,10 @@ export class HonchoRuntime {
         this.footer.set({ kind: "connecting" });
         break;
       case "connected":
+        if (this.paused) {
+          this.footer.set({ kind: "paused" });
+          break;
+        }
         this.footer.set({
           kind: "connected",
           peer: this.settings.peerName,
