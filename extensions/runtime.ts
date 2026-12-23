@@ -209,6 +209,8 @@ export class HonchoRuntime {
     this.startup = undefined;
     this.connecting = undefined;
     this.failedToken = undefined;
+    // The new account may have credits
+    this.paused = undefined;
     this.clearReconnect();
     const { generation } = this;
     const migration = this.migrate();

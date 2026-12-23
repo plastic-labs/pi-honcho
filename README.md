@@ -12,7 +12,7 @@ Honcho learns from your pi conversations and brings that context back:
 - **Saving**: every message you type and every reply pi gives is saved after each run, long ones in parts. Slash commands (skills, prompt templates) and runs other extensions start are not saved. When a pi session starts another `pi` process as a sub-agent, the sub-agent's messages carry `subagent: true` and `parent_session_id` in their metadata, and the prompt it was handed carries `handoff: true`.
 - **Tools**: the model calls `honcho_chat` when it needs to recall something: about you by default, limited to a `scope`, or across the whole `workspace`, with a `reasoning_level`. `honcho_search` searches past messages and the conclusions Honcho derived.
 
-The footer shows the connection state: `● honcho  user@pi · 019a2b3c-… · 1,284 conclusions`.
+The footer shows the connection state: `● honcho  user@pi · 019a2b3c-… · 1,284 conclusions`. When the Honcho account is out of credits it shows `▲ honcho  out of credits · memory paused`; messages sent until credits are added are not saved.
 
 ## Install
 

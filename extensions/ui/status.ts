@@ -89,7 +89,8 @@ export class FooterStatus {
       this.resting = state;
     }
     // A count refresh mid-task must not hide the spinner of a turn that is still blocked
-    if (this.tasks > 0 && this.state.kind === "working" && state.kind === "connected") {
+    const resting = state.kind === "connected" || state.kind === "paused";
+    if (this.tasks > 0 && this.state.kind === "working" && resting) {
       return;
     }
     this.state = state;
